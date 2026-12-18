@@ -1,6 +1,9 @@
+# Cobblemon Avatar Setup, made by bim https://granbull.carrd.co/
 import base64
 import copy
+import datetime
 import functools
+import gzip
 import json
 import math
 import os
@@ -11,7 +14,6 @@ import sys
 import uuid
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, colorchooser
-
 
 def fix_instruction_script(expr):
     if not isinstance(expr, str):
@@ -66,7 +68,8 @@ def fix_math_expr(expr):
 
     expr = expr.replace('\n', ' ').replace('\r', ' ')
     expr = expr.replace('\\', '')
-    
+    expr = deoptimize_math_expr(expr)
+
     expr = re.sub(r'(?<![=<>!~])=(?!=).*', '', expr)
 
     expr = re.sub(r'^\s*\+', '', expr)
@@ -142,6 +145,69 @@ def fix_math_expr(expr):
     expr = re.sub(r'([+\-*/<>=(,]\s*)+$', '', expr)
     
     return expr.strip()
+
+RAD_FACTOR = "0.0174532925199433"
+ANIM_TIME_FAST = "select(2,...):getTime()"
+_FAST_TIME_RE = re.compile(r'select\(\s*2\s*,\s*\.\.\.\s*\)\s*:\s*getTime\(\s*\)')
+_FAST_TRIG_RE = re.compile(r'\bmath\.(sin|cos)\(\s*' + re.escape(RAD_FACTOR) + r'\s*\*\s*\(', re.IGNORECASE)
+_SLOW_TRIG_RE = re.compile(r'\bMath\.(sin|cos)\(')
+
+
+def _close_paren(expr, start):
+    depth, j = 1, start
+    while j < len(expr) and depth > 0:
+        if expr[j] == '(':
+            depth += 1
+        elif expr[j] == ')':
+            depth -= 1
+        j += 1
+    return None if depth else j
+
+
+def deoptimize_math_expr(expr):
+    if not isinstance(expr, str):
+        return expr
+    expr = _FAST_TIME_RE.sub('q.anim_time', expr)
+    while True:
+        m = _FAST_TRIG_RE.search(expr)
+        if not m:
+            return expr
+        end = _close_paren(expr, m.end())
+        if end is None or end >= len(expr) or expr[end] != ')':
+            return expr
+        inner = expr[m.end():end - 1]
+        expr = f"{expr[:m.start()]}Math.{m.group(1).lower()}({inner}){expr[end + 1:]}"
+
+
+def _inline_trig(expr):
+    out, i = [], 0
+    while True:
+        m = _SLOW_TRIG_RE.search(expr, i)
+        if not m:
+            out.append(expr[i:])
+            break
+        start = m.end()
+        j = _close_paren(expr, start)
+        if j is None:
+            out.append(expr[i:])
+            break
+        out.append(expr[i:m.start()])
+        out.append(f"math.{m.group(1)}({RAD_FACTOR}*({_inline_trig(expr[start:j - 1])}))")
+        i = j
+    return ''.join(out)
+
+
+@functools.lru_cache(maxsize=1024)
+def optimize_math_expr(expr):
+    if not isinstance(expr, str):
+        return expr
+    try:
+        float(expr.strip())
+        return expr
+    except ValueError:
+        pass
+    expr = re.sub(r'\b(?:q|query)\.anim_time\b', ANIM_TIME_FAST, expr)
+    return _inline_trig(expr)
 
 
 global_fix_math_expr = fix_math_expr
@@ -328,15 +394,20 @@ def eval_molang_val(val, t, default_val=0.0):
         'KeySound': ctx.KeySound
     }
     try:
-        res = eval(clean_expr, safe_globals)
+        res = eval(_compiled_expr(clean_expr), safe_globals)
         return float(res)
     except Exception:
         try:
             fallback = re.sub(r'KeySound\([^)]*\)', '0', clean_expr)
-            res = eval(fallback, safe_globals)
+            res = eval(_compiled_expr(fallback), safe_globals)
             return float(res)
         except Exception:
             return default_val
+
+
+@functools.lru_cache(maxsize=4096)
+def _compiled_expr(expr):
+    return compile(expr, "<molang>", "eval")
 
 
 def has_math_expr(val):
@@ -367,6 +438,7 @@ def extract_trig_args(expr):
 
 
 def get_expr_frequencies(expr):
+    expr = deoptimize_math_expr(expr)
     freqs = []
     m1 = re.findall(r'(?:q|query)\.anim_time\s*\*\s*90\s*\*\s*([0-9.]+)', expr)
     for f in m1: freqs.append(float(f))
@@ -391,7 +463,7 @@ def get_expr_frequencies(expr):
     return freqs
 
 
-def calculate_loop_length(anim):
+def _heuristic_loop_length(anim):
     existing_len = anim.get('length', 0)
     all_freqs = []
     animators = anim.get('animators', {})
@@ -451,6 +523,117 @@ def calculate_loop_length(anim):
             return math_T
 
     return math_T if math_T else (existing_len if existing_len > 0.05 else 4.0)
+
+
+LOOP_TOLERANCE = 0.02
+LOOP_GRID = 48
+LOOP_MIN_PERIOD = 1 / 12
+LOOP_MAX_PERIOD = 16.0
+LOOP_NAMES = ('_idle', '_walk', '_run', '_fly', '_swim', '_dive')
+
+
+def _motion_channels(anim):
+    animators = anim.get('animators', {})
+    items = list(animators.values()) if isinstance(animators, dict) else (animators or [])
+    groups, has_math, max_non_math_t, has_effects = [], False, 0.0, False
+    for a in items:
+        if not isinstance(a, dict):
+            continue
+        by_ch = {}
+        for kf in a.get('keyframes', []):
+            if not isinstance(kf, dict):
+                continue
+            if kf.get('channel') not in ('rotation', 'position', 'scale'):
+                has_effects = True
+                continue
+            by_ch.setdefault(kf['channel'], []).append(kf)
+            kf_math = any(has_math_expr(v) for dp in kf.get('data_points', []) if isinstance(dp, dict) for v in dp.values())
+            has_math = has_math or kf_math
+            if not kf_math:
+                max_non_math_t = max(max_non_math_t, float(kf.get('time', 0) or 0))
+        groups.extend(by_ch.values())
+    return groups, has_math, max_non_math_t, has_effects
+
+
+def _motion_sampler(groups):
+    cache = {}
+    def f(t):
+        key = round(t, 6)
+        v = cache.get(key)
+        if v is None:
+            v = []
+            for kfs in groups:
+                val = eval_channel_at_time(kfs, t)
+                v.extend((val['x'], val['y'], val['z']))
+            cache[key] = v
+        return v
+    return f
+
+
+def _same_motion(a, b):
+    return all(abs(x - y) <= LOOP_TOLERANCE for x, y in zip(a, b))
+
+
+def _smallest_period(f, hint_periods=()):
+    g = 1.0 / LOOP_GRID
+    first = f(0.0)
+    if all(_same_motion(first, f(i * g)) for i in range(1, int(2 * LOOP_GRID) + 1)):
+        return None
+    candidates = {round(k * g, 6) for k in range(int(LOOP_MIN_PERIOD * LOOP_GRID), int(LOOP_MAX_PERIOD * LOOP_GRID) + 1)}
+    for p in hint_periods:
+        if p >= LOOP_MIN_PERIOD:
+            k = 1
+            while k * p <= LOOP_MAX_PERIOD + 1e-9:
+                candidates.add(round(k * p, 6))
+                k += 1
+    for T in sorted(candidates):
+        if not _same_motion(first, f(T)):
+            continue
+        steps = int(max(T, 1.0) * LOOP_GRID) + 1
+        if all(_same_motion(f(i * g), f(i * g + T)) for i in range(steps)):
+            return T
+    return None
+
+
+def _smallest_divisor_period(f, length):
+    n = max(12, int(math.ceil(round(length * LOOP_GRID) / 12.0)) * 12)
+    vals = [f(length * i / n) for i in range(n)]
+    if all(_same_motion(vals[0], v) for v in vals):
+        return length
+    for k in sorted((k for k in range(2, n + 1) if n % k == 0), reverse=True):
+        if length / k < LOOP_MIN_PERIOD:
+            continue
+        s = n // k
+        if all(_same_motion(vals[i], vals[(i + s) % n]) for i in range(n)):
+            return round(length / k, 5)
+    return length
+
+
+def calculate_loop_length(anim):
+    existing_len = float(anim.get('length', 0) or 0)
+    groups, has_math, max_non_math_t, has_effects = _motion_channels(anim)
+    if not has_math:
+        return existing_len
+    name = anim.get('name', '')
+    is_loop = anim.get('loop') == 'loop' or name.endswith(LOOP_NAMES) or name == 'sleep'
+    if not is_loop or has_effects:
+        return existing_len if existing_len > 0.05 else _heuristic_loop_length(anim)
+    f = _motion_sampler(groups)
+    if max_non_math_t <= 0.01:
+        hints = []
+        for kfs in groups:
+            for kf in kfs:
+                for dp in kf.get('data_points', []):
+                    if isinstance(dp, dict):
+                        for v in dp.values():
+                            if has_math_expr(v):
+                                hints.extend(4.0 / fr for fr in get_expr_frequencies(v) if fr > 1e-6)
+        period = _smallest_period(f, hints)
+        if period and (existing_len <= 0.05 or period <= existing_len + 1e-6):
+            return round(period, 5)
+    if existing_len > 0.05:
+        return _smallest_divisor_period(f, existing_len)
+    return _heuristic_loop_length(anim)
 
 
 def eval_keyframe_dp(kf, t):
@@ -576,6 +759,38 @@ def prune_consecutive_keyframes(kfs):
     return pruned
 
 
+def _kf_values(kf):
+    dps = kf.get('data_points') or [{}]
+    dp = dps[0] if isinstance(dps[0], dict) else {}
+    try:
+        return [float(dp.get(c, 0)) for c in ('x', 'y', 'z')]
+    except (ValueError, TypeError):
+        return None
+
+
+def prune_linear_keyframes(kfs, tol=LOOP_TOLERANCE * 1.5):
+    if len(kfs) < 3:
+        return kfs
+    vals = [_kf_values(k) for k in kfs]
+    if any(v is None for v in vals):
+        return kfs
+    times = [float(k.get('time', 0) or 0) for k in kfs]
+    kept, anchor = [kfs[0]], 0
+    for j in range(2, len(kfs)):
+        t0, t1 = times[anchor], times[j]
+        fits = t1 - t0 > 1e-9
+        for i in range(anchor + 1, j):
+            if not fits:
+                break
+            a = (times[i] - t0) / (t1 - t0)
+            fits = all(abs(vals[anchor][c] + (vals[j][c] - vals[anchor][c]) * a - vals[i][c]) <= tol for c in range(3))
+        if not fits:
+            kept.append(kfs[j - 1])
+            anchor = j - 1
+    kept.append(kfs[-1])
+    return kept
+
+
 def bake_animation_math(anim, rate=6, interpolation="linear"):
     anim_name = anim.get("name", "")
     if anim_name.endswith(('_idle', '_walk', '_run', '_fly', '_swim', '_dive')) or anim_name == "sleep":
@@ -616,8 +831,7 @@ def bake_animation_math(anim, rate=6, interpolation="linear"):
     if num_frames < 1:
         num_frames = 1
 
-    sample_times = [round(i / fps, 5) for i in range(num_frames + 1)]
-    sample_times[-1] = round(duration, 5)
+    sample_times = [round(duration * i / num_frames, 5) for i in range(num_frames + 1)]
 
     anim['length'] = round(duration, 5)
     is_loop = anim.get('loop') == 'loop'
@@ -672,6 +886,8 @@ def bake_animation_math(anim, rate=6, interpolation="linear"):
                     baked_channel_kfs[-1]['data_points'] = copy.deepcopy(baked_channel_kfs[0]['data_points'])
 
                 baked_channel_kfs = prune_consecutive_keyframes(baked_channel_kfs)
+                if interp_val == "linear":
+                    baked_channel_kfs = prune_linear_keyframes(baked_channel_kfs)
 
                 new_kfs.extend(baked_channel_kfs)
                 total_baked_kfs += len(baked_channel_kfs)
@@ -728,17 +944,6 @@ def model_has_math_animations(model_data):
                                 if has_math_expr(v):
                                     return True
     return False
-
-
-def file_has_math_animations(file_path):
-    if not file_path or not os.path.exists(file_path):
-        return False
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            model_data = json.load(f)
-        return model_has_math_animations(model_data)
-    except Exception:
-        return False
 
 
 def is_identity_coord(val, ch):
@@ -985,12 +1190,237 @@ class Tooltip:
             self.tip_window = None
 
 
+def png_size(data):
+    if data and len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return struct.unpack(">II", data[16:24])
+    return None
+
+
+def texture_image_size(texture, base_path):
+    for rel in (texture.get("relative_path"), texture.get("path")):
+        if isinstance(rel, str) and rel:
+            path = rel if os.path.isabs(rel) else os.path.join(base_path, rel)
+            try:
+                with open(path, "rb") as f:
+                    size = png_size(f.read(24))
+                if size:
+                    return size
+            except OSError:
+                pass
+    src = texture.get("source")
+    if isinstance(src, str) and src.startswith("data:image/png;base64,"):
+        try:
+            return png_size(base64.b64decode(src.split(",", 1)[1][:44]))
+        except ValueError:
+            pass
+    return None
+
+
+def scale_face_uvs(face, sx, sy):
+    uv = face.get("uv")
+    if isinstance(uv, list) and len(uv) == 4:
+        face["uv"] = [round(uv[0] * sx, 4), round(uv[1] * sy, 4), round(uv[2] * sx, 4), round(uv[3] * sy, 4)]
+    elif isinstance(uv, dict):
+        face["uv"] = {k: [round(p[0] * sx, 4), round(p[1] * sy, 4)] for k, p in uv.items()}
+
+
+def clean_textures(model, base_path, was_bedrock):
+    res = model.get("resolution") or {}
+    res_w, res_h = res.get("width") or 16, res.get("height") or 16
+    changed = False
+
+    def put(tex, key, val):
+        nonlocal changed
+        if tex.get(key) != val:
+            tex[key] = val
+            changed = True
+
+    kept, remap, scale, by_name = [], {}, {}, {}
+    for i, tex in enumerate(model["textures"]):
+        if not isinstance(tex, dict):
+            remap[i] = len(kept)
+            kept.append(tex)
+            continue
+        size = texture_image_size(tex, base_path)
+        if size:
+            put(tex, "width", size[0])
+            put(tex, "height", size[1])
+        if was_bedrock or not tex.get("uv_width") or not tex.get("uv_height"):
+            put(tex, "uv_width", res_w)
+            put(tex, "uv_height", res_h)
+
+        name = str(tex.get("name", "")).strip().lower()
+        if name.endswith(".png"):
+            name = name[:-4]
+        if name and name in by_name:
+            j = by_name[name]
+            remap[i] = j
+            first = kept[j]
+            sx, sy = first["uv_width"] / tex["uv_width"], first["uv_height"] / tex["uv_height"]
+            if (sx, sy) != (1, 1):
+                scale[i] = (sx, sy)
+            changed = True
+        else:
+            remap[i] = len(kept)
+            if name:
+                by_name[name] = len(kept)
+            kept.append(tex)
+
+    if len(kept) < len(model["textures"]):
+        model["textures"] = kept
+        for el in model.get("elements", []):
+            faces = el.get("faces") if isinstance(el, dict) else None
+            if not isinstance(faces, dict):
+                continue
+            for face in faces.values():
+                t = face.get("texture") if isinstance(face, dict) else None
+                if isinstance(t, int) and not isinstance(t, bool) and t in remap:
+                    if t in scale:
+                        scale_face_uvs(face, *scale[t])
+                    face["texture"] = remap[t]
+    return changed
+
+BACKUP_DIR = "Backups"
+BACKUP_KEEP = 5
+BACKUP_EXT = ".bbmodel.gz"
+
+def list_backups(base_path, model_file=None):
+    d = os.path.join(base_path, BACKUP_DIR)
+    out = []
+    if not os.path.isdir(d):
+        return out
+    for f in os.listdir(d):
+        m = re.match(r'^(.+)__(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})(?:_(\d+))?' + re.escape(BACKUP_EXT) + '$', f)
+        if not m:
+            continue
+        name = m.group(1) + ".bbmodel"
+        if model_file and name != model_file:
+            continue
+        try:
+            when = datetime.datetime.strptime(m.group(2), "%Y-%m-%d_%H-%M-%S")
+        except ValueError:
+            continue
+        out.append((os.path.join(d, f), name, when, int(m.group(3) or 0)))
+    out.sort(key=lambda b: (b[2], b[3]), reverse=True)
+    return [b[:3] for b in out]
+
+
+def backup_model(base_path, model_file, text):
+    d = os.path.join(base_path, BACKUP_DIR)
+    os.makedirs(d, exist_ok=True)
+    stem = model_file.rsplit(".bbmodel", 1)[0]
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    taken = [re.match(re.escape(f"{stem}__{stamp}") + r'(?:_(\d+))?' + re.escape(BACKUP_EXT) + '$', f) for f in os.listdir(d)]
+    taken = [int(t.group(1) or 0) for t in taken if t]
+    n = max(taken) + 1 if taken else 0
+    path = os.path.join(d, f"{stem}__{stamp}{f'_{n}' if n else ''}{BACKUP_EXT}")
+    with gzip.open(path, "wt", encoding="utf-8") as f:
+        f.write(text)
+    for old_path, _, _ in list_backups(base_path, model_file)[BACKUP_KEEP:]:
+        try:
+            os.remove(old_path)
+        except OSError:
+            pass
+    return path
+
+
+def restore_backup(base_path, backup_path, model_file):
+    with gzip.open(backup_path, "rt", encoding="utf-8") as f:
+        text = f.read()
+    json.loads(text)
+    model_path = os.path.join(base_path, model_file)
+    with open(model_path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+BAKE_PRESETS = {
+    "Quality": (6, "Smoothest curves, biggest file. Best for slow, wide motions."),
+    "Balanced": (4, "A good middle ground for most Pokémon."),
+    "Lightweight": (2, "Smallest file. Fast wiggles can look a bit stiff."),
+}
+
+
+MIN_WINDOW_W, MIN_WINDOW_H = 260, 200
+
+
+class ScrollFrame:
+    def __init__(self, parent, padx=0, pady=0):
+        self.outer = tk.Frame(parent)
+        self.canvas = tk.Canvas(self.outer, highlightthickness=0, bd=0, yscrollincrement=20, xscrollincrement=20)
+        self.vbar = tk.Scrollbar(self.outer, orient=tk.VERTICAL, command=self.canvas.yview)
+        self.hbar = tk.Scrollbar(self.outer, orient=tk.HORIZONTAL, command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=self.vbar.set, xscrollcommand=self.hbar.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.outer.grid_rowconfigure(0, weight=1)
+        self.outer.grid_columnconfigure(0, weight=1)
+        self.inner = tk.Frame(self.canvas, padx=padx, pady=pady)
+        self.window = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
+        self.bars = (False, False)
+        self.size = None
+        self.inner.bind("<Configure>", self.layout)
+        self.outer.bind("<Configure>", self.layout)
+        top = parent.winfo_toplevel()
+        top.bind("<MouseWheel>", self.on_wheel, add="+")
+        top.bind("<Shift-MouseWheel>", lambda e: self.on_wheel(e, horizontal=True), add="+")
+        top.bind("<Button-4>", lambda e: self.scroll(-1), add="+")
+        top.bind("<Button-5>", lambda e: self.scroll(1), add="+")
+
+    def layout(self, event=None):
+        rw, rh = self.inner.winfo_reqwidth(), self.inner.winfo_reqheight()
+        ow, oh = self.outer.winfo_width(), self.outer.winfo_height()
+        if ow <= 1 or oh <= 1:
+            return
+        sb_w, sb_h = self.vbar.winfo_reqwidth(), self.hbar.winfo_reqheight()
+        need_v = rh > oh
+        need_h = rw > ow - (sb_w if need_v else 0)
+        if need_h and not need_v:
+            need_v = rh > oh - sb_h
+        if (need_v, need_h) != self.bars:
+            self.bars = (need_v, need_h)
+            if need_v:
+                self.vbar.grid(row=0, column=1, sticky="ns")
+            else:
+                self.vbar.grid_remove()
+            if need_h:
+                self.hbar.grid(row=1, column=0, sticky="ew")
+            else:
+                self.hbar.grid_remove()
+        cw = ow - (sb_w if need_v else 0)
+        ch = oh - (sb_h if need_h else 0)
+        size = (max(rw, cw), max(rh, ch))
+        if size != self.size:
+            self.size = size
+            self.canvas.itemconfigure(self.window, width=size[0], height=size[1])
+            self.canvas.configure(scrollregion=(0, 0, size[0], size[1]))
+
+    def owns(self, widget):
+        try:
+            return str(widget).startswith(str(self.outer))
+        except Exception:
+            return False
+
+    def scroll(self, units, horizontal=False):
+        need_v, need_h = self.bars
+        if horizontal and need_h:
+            self.canvas.xview_scroll(units, "units")
+        elif not horizontal and need_v:
+            self.canvas.yview_scroll(units, "units")
+
+    def on_wheel(self, event, horizontal=False):
+        if not self.owns(event.widget) or event.widget.winfo_class() in ("Text", "TCombobox", "Listbox"):
+            return
+        step = event.delta / 120 if abs(event.delta) >= 120 else (1 if event.delta > 0 else -1)
+        self.scroll(-int(step) or (-1 if event.delta > 0 else 1), horizontal)
+
+    def fit(self, max_w, max_h):
+        self.inner.update_idletasks()
+        self.canvas.configure(width=min(self.inner.winfo_reqwidth(), max_w), height=min(self.inner.winfo_reqheight(), max_h))
+
+
 class AvatarBuilderApp:
     def __init__(self, root, base_path=None):
         self.root = root
-        self.root.title("Cobblemon Avatar Setup")
-        self.root.config(padx=20, pady=10)
-        self.root.minsize(400, 380)
+        self.root.title("Cobblemon Avatar Setup v1.3")
+        self.root.minsize(MIN_WINDOW_W, MIN_WINDOW_H)
         
         # cute little icon
         if base_path:
@@ -1022,15 +1452,15 @@ class AvatarBuilderApp:
         self.crosshair_var = tk.BooleanVar(value=True)
         self.extra_anims_var = tk.BooleanVar(value=False)
         self.bake_math_var = tk.BooleanVar(value=False)
-        self.bake_rate_var = tk.StringVar(value="6")
-        self.bake_interp_var = tk.StringVar(value="Linear")
+        self.bake_quality_var = tk.StringVar(value="Quality")
+        self.bake_interp_var = tk.StringVar(value="Smooth")
         self.anim_textures_data = []
         self.quirks_data = []
         self.status_timer = None
 
         self.fixes_vars = {
-            "bake_math": self.bake_math_var,
             "fix_math_expr": tk.BooleanVar(value=True),
+            "optimize_math_expr": tk.BooleanVar(value=True),
             "sound_instruction_keyframes": tk.BooleanVar(value=True),
             "auto_loop_anims": tk.BooleanVar(value=True),
             "strip_anim_prefix": tk.BooleanVar(value=True),
@@ -1047,254 +1477,14 @@ class AvatarBuilderApp:
             return os.path.exists(os.path.join(path, "avatar.json")) and os.path.exists(os.path.join(path, "config.lua"))
 
         if not is_valid_avatar_dir(self.base_path):
-            messagebox.showinfo("Select Folder", "No valid avatar found in the current folder.\n\nPlease select your avatar folder.")
-            selected_dir = filedialog.askdirectory(title="Select Avatar Folder")
-            if not selected_dir:
+            if not self.choose_avatar_dir(is_valid_avatar_dir):
                 self.root.destroy()
                 return
-            self.base_path = selected_dir
-            if not is_valid_avatar_dir(self.base_path):
-                messagebox.showerror("Error", "The selected folder does not contain an avatar.json and config.lua. Closing.")
-                self.root.destroy()
-                return
-            
+
         self.setup_ui()
         self.load_posers()
         self.refresh_models()
         
-    def setup_ui(self):
-        main_input_frame = tk.Frame(self.root)
-        main_input_frame.pack(pady=(15, 5))
-        main_input_frame.columnconfigure(0, weight=1)
-        main_input_frame.columnconfigure(1, weight=0)
-        
-        lbl_model = tk.Label(main_input_frame, text="Select .bbmodel:")
-        lbl_model.grid(row=0, column=0, columnspan=2, pady=(0, 2))
-        
-        self.model_var = tk.StringVar()
-        self.model_cb = ttk.Combobox(main_input_frame, textvariable=self.model_var, state="readonly")
-        self.model_cb.grid(row=1, column=0, sticky="ew", padx=(0, 5))
-        self.model_cb.bind("<<ComboboxSelected>>", self.on_model_select)
-        btn_refresh = tk.Button(main_input_frame, text="Refresh", command=self.refresh_models, width=8)
-        btn_refresh.grid(row=1, column=1)
-
-        tip_model = "Select the main .bbmodel containing your Pokémon's 3D model and animations."
-        Tooltip(lbl_model, tip_model)
-        
-        lbl_name = tk.Label(main_input_frame, text="Name:")
-        lbl_name.grid(row=2, column=0, columnspan=2, pady=(8, 2))
-        self.name_entry = tk.Entry(main_input_frame, textvariable=self.avatar_name_var, width=33, font=("Segoe UI", 9))
-        self.name_entry.grid(row=3, column=0, columnspan=2, sticky="ew")
-
-        tip_name = "The display name of your avatar in the Figura wardrobe menu."
-        Tooltip(lbl_name, tip_name)
-
-        lbl_desc = tk.Label(main_input_frame, text="Description:")
-        lbl_desc.grid(row=4, column=0, columnspan=2, pady=(8, 2))
-        self.desc_text = tk.Text(main_input_frame, width=33, height=2, wrap=tk.WORD, font=("Segoe UI", 9))
-        self.desc_text.grid(row=5, column=0, columnspan=2, sticky="ew")
-        self.desc_text.bind("<KeyRelease>", self.on_desc_modified)
-        self.desc_text.bind("<<Modified>>", self.on_desc_modified)
-
-        tip_desc = "The description shown for your avatar in the Figura wardrobe menu."
-        Tooltip(lbl_desc, tip_desc)
-
-        lbl_poser = tk.Label(main_input_frame, text="Select Poser:")
-        lbl_poser.grid(row=6, column=0, columnspan=2, pady=(8, 2))
-        
-        self.poser_var = tk.StringVar()
-        self.poser_cb = ttk.Combobox(main_input_frame, textvariable=self.poser_var, state="readonly")
-        self.poser_cb.grid(row=7, column=0, sticky="ew", padx=(0, 5))
-        btn_poser_auto = tk.Button(main_input_frame, text="Auto", command=self.auto_detect_poser, width=8)
-        btn_poser_auto.grid(row=7, column=1)
-
-        tip_poser = "Determines which animation poser script to use based on the current animation set."
-        Tooltip(lbl_poser, tip_poser)
-        
-        lbl_head = tk.Label(main_input_frame, text="Head Group Path:")
-        lbl_head.grid(row=8, column=0, columnspan=2, pady=(8, 2))
-        
-        head_inner_frame = tk.Frame(main_input_frame)
-        head_inner_frame.grid(row=9, column=0, sticky="ew", padx=(0, 5))
-        
-        self.head_prefix_var = tk.StringVar()
-        tk.Label(head_inner_frame, textvariable=self.head_prefix_var, fg="gray").pack(side=tk.LEFT)
-        self.head_var = tk.StringVar()
-        head_entry = tk.Entry(head_inner_frame, textvariable=self.head_var)
-        head_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        
-        btn_head_auto = tk.Button(main_input_frame, text="Auto", command=self.auto_find_head_path, width=8)
-        btn_head_auto.grid(row=9, column=1)
-
-        tip_head = "Path to the head bone/group in the model, allowing head tracking to look where the player looks."
-        Tooltip(lbl_head, tip_head)
-        
-        self.adv_toggle_btn = tk.Button(self.root, text="Advanced Settings ▼", command=self.toggle_advanced_settings)
-        self.adv_toggle_btn.pack(pady=(15, 5))
-        
-        self.adv_frame = tk.Frame(self.root)
-
-        lbl_scale = tk.Label(self.adv_frame, text="Pokémon Scale:")
-        lbl_scale.grid(row=0, column=0, sticky="e", pady=2)
-        entry_scale = tk.Entry(self.adv_frame, textvariable=self.scale_var, width=10)
-        entry_scale.grid(row=0, column=1, sticky="w", padx=5, pady=2)
-        tip_scale = "Changes the scale of the model in-game."
-        Tooltip(lbl_scale, tip_scale)
-
-        lbl_cam = tk.Label(self.adv_frame, text="Camera Height:")
-        lbl_cam.grid(row=1, column=0, sticky="e", pady=2)
-        entry_cam = tk.Entry(self.adv_frame, textvariable=self.camheight_var, width=10)
-        entry_cam.grid(row=1, column=1, sticky="w", padx=5, pady=2)
-        tip_cam = "Adjusts first-person and third-person camera eye height to match your model's height."
-        Tooltip(lbl_cam, tip_cam)
-
-        lbl_np = tk.Label(self.adv_frame, text="Nameplate Pivot:")
-        lbl_np.grid(row=2, column=0, sticky="e", pady=2)
-        entry_np = tk.Entry(self.adv_frame, textvariable=self.nameplatepivot_var, width=10)
-        entry_np.grid(row=2, column=1, sticky="w", padx=5, pady=2)
-        tip_np = "Vertical height offset for the player nameplate above your model."
-        Tooltip(lbl_np, tip_np)
-
-        lbl_pdoll = tk.Label(self.adv_frame, text="Paperdoll Scale:")
-        lbl_pdoll.grid(row=3, column=0, sticky="e", pady=2)
-        entry_pdoll = tk.Entry(self.adv_frame, textvariable=self.pdollscale_var, width=10)
-        entry_pdoll.grid(row=3, column=1, sticky="w", padx=5, pady=2)
-        tip_pdoll = "Changes the scale of your avatar in the inventory menu and the Figura paperdoll feature."
-        Tooltip(lbl_pdoll, tip_pdoll)
-
-        self.player_icon_label = tk.Label(self.adv_frame, text="Player Icon:")
-        self.player_icon_label.grid(row=4, column=0, sticky="e", pady=2)
-        self.player_icon_btn = tk.Button(self.adv_frame, text="Browse...", command=self.browse_player_icon)
-        self.player_icon_btn.grid(row=4, column=1, sticky="w", padx=5, pady=2)
-        tip_icon = "Select a custom image (.png, .jpg, etc.) to display as your avatar icon in the Figura menu and player list (TAB). Automatically squared and optimized."
-        Tooltip(self.player_icon_label, tip_icon)
-
-        lbl_color = tk.Label(self.adv_frame, text="Figura Icon Color:")
-        lbl_color.grid(row=5, column=0, sticky="e", pady=2)
-        color_frame = tk.Frame(self.adv_frame)
-        color_frame.grid(row=5, column=1, sticky="w", padx=5, pady=2)
-        self.color_entry = tk.Entry(color_frame, textvariable=self.icon_color_var, width=9)
-        self.color_entry.pack(side=tk.LEFT, padx=(0, 5))
-        self.color_entry.bind("<KeyRelease>", self.on_color_text_change)
-        self.color_preview_btn = tk.Button(
-            color_frame,
-            text="       ",
-            relief=tk.RAISED,
-            bg=self.icon_color_var.get(),
-            activebackground=self.icon_color_var.get(),
-            command=self.pick_icon_color,
-            cursor="hand2"
-        )
-        self.color_preview_btn.pack(side=tk.LEFT)
-        tip_col = "Changes the color of the Figura triangle next to your name and the color of the text in the Figura menu while your avatar is selected."
-        Tooltip(lbl_color, tip_col)
-
-        lbl_speedscale = tk.Label(self.adv_frame, text="Speed Scale:")
-        lbl_speedscale.grid(row=6, column=0, sticky="e", pady=2)
-        speed_frame = tk.Frame(self.adv_frame)
-        speed_frame.grid(row=6, column=1, sticky="w", padx=5, pady=2)
-        chk_speed = tk.Checkbutton(speed_frame, variable=self.speedscale_var, command=lambda: toggle_speed())
-        chk_speed.pack(side=tk.LEFT)
-        speed_opt = tk.Frame(speed_frame)
-        lbl_spd_val = tk.Label(speed_opt, text="Speed:")
-        lbl_spd_val.pack(side=tk.LEFT, padx=(5, 2))
-        entry_spd_val = tk.Entry(speed_opt, textvariable=self.movespeed_var, width=6)
-        entry_spd_val.pack(side=tk.LEFT)
-        
-        tip_spdscale = "Scales walk/run animation speed based on your Pokémon's movement speed."
-        Tooltip(lbl_speedscale, tip_spdscale)
-
-        def toggle_speed():
-            if self.speedscale_var.get():
-                speed_opt.pack(side=tk.LEFT)
-            else:
-                speed_opt.pack_forget()
-        self.toggle_speed_fn = toggle_speed
-        toggle_speed()
-
-        lbl_cry = tk.Label(self.adv_frame, text="Custom Cry:")
-        lbl_cry.grid(row=7, column=0, sticky="e", pady=2)
-        cry_frame = tk.Frame(self.adv_frame)
-        cry_frame.grid(row=7, column=1, sticky="w", padx=5, pady=2)
-        chk_cry = tk.Checkbutton(cry_frame, variable=self.customcry_var, command=lambda: toggle_cry())
-        chk_cry.pack(side=tk.LEFT)
-        cry_opt = tk.Frame(cry_frame)
-        cry_btn = tk.Button(cry_opt, text="Browse...", command=lambda: select_cry())
-        cry_btn.pack(side=tk.LEFT, padx=(5, 2))
-
-        tip_cry = "Enable a custom sound effect (.ogg) when your avatar plays its cry animation."
-        Tooltip(lbl_cry, tip_cry)
-
-        def select_cry():
-            filepath = filedialog.askopenfilename(parent=self.root, filetypes=[("OGG Audio Files", "*.ogg")])
-            if filepath:
-                self.cryfile_var.set(filepath)
-                self.show_status(f"Custom cry selected ({os.path.basename(filepath)})!", "green")
-        
-        def toggle_cry():
-            if self.customcry_var.get():
-                cry_opt.pack(side=tk.LEFT)
-                if not self.cryfile_var.get():
-                    model_file = self.model_var.get()
-                    if model_file:
-                        modelname = model_file.rsplit(".bbmodel", 1)[0]
-                        base_cry_name = modelname.split("_")[0]
-                        expected_cry = os.path.join(self.base_path, f"{base_cry_name}_cry.ogg")
-                        if os.path.exists(expected_cry):
-                            self.cryfile_var.set(expected_cry)
-                        else:
-                            legacy_cry = os.path.join(self.base_path, f"{modelname}_cry.ogg")
-                            if os.path.exists(legacy_cry):
-                                self.cryfile_var.set(legacy_cry)
-            else:
-                cry_opt.pack_forget()
-        self.toggle_cry_fn = toggle_cry
-        self.cry_btn = cry_btn
-        toggle_cry()
-
-        lbl_extra = tk.Label(self.adv_frame, text="Extra Animations:")
-        lbl_extra.grid(row=8, column=0, sticky="e", pady=2)
-        chk_extra = tk.Checkbutton(self.adv_frame, variable=self.extra_anims_var)
-        chk_extra.grid(row=8, column=1, sticky="w", padx=5, pady=2)
-        tip_extra = "Enables the 'Extras' poser, which adds the 'riding', 'ground_idle_sneak' and 'ground_walk_sneak' animations."
-        Tooltip(lbl_extra, tip_extra)
-
-        btn_fixes = tk.Button(self.adv_frame, text="Fixes...", command=self.open_fixes_dialog, width=28)
-        btn_fixes.grid(row=9, column=0, columnspan=2, pady=(8, 2))
-
-        btn_anim_tex = tk.Button(self.adv_frame, text="Animated Textures...", command=self.open_animated_textures_dialog, width=28)
-        btn_anim_tex.grid(row=10, column=0, columnspan=2, pady=(2, 2))
-        self.btn_anim_tex = btn_anim_tex
-        self.anim_tex_tooltip = Tooltip(self.btn_anim_tex, "", allow_disabled=True)
-
-        btn_quirks = tk.Button(self.adv_frame, text="Quirks...", command=self.open_quirks_dialog, width=28)
-        btn_quirks.grid(row=11, column=0, columnspan=2, pady=(2, 5))
-
-        self.adv_frame.grid_columnconfigure(0, minsize=150)
-        self.adv_frame.grid_columnconfigure(1, minsize=190)
-        self.adv_expanded = False
-        
-        self.run_btn = tk.Button(self.root, text="Run Setup", command=self.run_setup, width=15)
-        self.run_btn.pack(pady=(20, 5))
-        
-        self.status_label = tk.Label(self.root, text="", fg="green", wraplength=300)
-        self.status_label.pack(pady=(0, 5))
-
-        footer_text = "Based on the work of kcin2001\nMade with ♥ by Granbull"
-        tk.Label(self.root, text=footer_text, fg="grey", font=("Segoe UI", 8)).pack(side=tk.BOTTOM, pady=(0, 5))
-
-        self.update_portrait_ui_state()
-        self.update_animated_textures_ui_state()
-        self.update_window_minsize()
-
-    def update_window_minsize(self):
-        desc_h = int(self.desc_text.cget("height")) if hasattr(self, 'desc_text') else 2
-        extra_h = max(0, (desc_h - 2) * 18)
-        if getattr(self, 'adv_expanded', False):
-            self.root.minsize(420, 620 + extra_h)
-        else:
-            self.root.minsize(420, 440 + extra_h)
-
     def on_desc_modified(self, event=None):
         if not hasattr(self, 'desc_text'):
             return
@@ -1622,120 +1812,6 @@ class AvatarBuilderApp:
         for k, v in self.fixes_vars.items():
             v.set(val)
 
-    def open_fixes_dialog(self):
-        dlg = tk.Toplevel(self.root)
-        dlg.title("Configure Model Fixes")
-        dlg.transient(self.root)
-        dlg.grab_set()
-        dlg.resizable(False, False)
-
-        tk.Label(dlg, text="Select which fixes and optimizations to apply:", font=("Segoe UI", 9, "bold")).pack(pady=(10, 5), padx=15, anchor="w")
-
-        btn_frame = tk.Frame(dlg)
-        btn_frame.pack(fill=tk.X, padx=15, pady=(0, 6))
-        btn_sel_all = tk.Button(btn_frame, text="Select All", width=12, command=lambda: self.set_all_fixes(True))
-        btn_sel_all.pack(side=tk.LEFT, padx=(0, 5))
-        btn_desel_all = tk.Button(btn_frame, text="Deselect All", width=12, command=lambda: self.set_all_fixes(False))
-        btn_desel_all.pack(side=tk.LEFT)
-
-        content_frame = tk.Frame(dlg, padx=15, pady=5)
-        content_frame.pack(fill=tk.BOTH, expand=True)
-
-        fix_groups = [
-            ("Math & Animation Fixes", [
-                ("bake_math", "Bake Math Animations", "Bakes math curves into normal keyframes. Fixes 'Script overran resource limits!' errors, but adds a few kb to the avatar."),
-                ("fix_math_expr", "Fix Math Syntax Errors", "Fixes syntax errors in Molang math (missing operands, NaN, operators, etc.)."),
-                ("sound_instruction_keyframes", "Fix Sound & Instruction Keyframes", "Converts Bedrock sound channels and Molang instructions to KeySound. Fixes crashes on flying Pokémon wing flaps and sound effects."),
-                ("auto_loop_anims", "Auto-Loop Standard Animations", "Sets standard animation cycles (idle, walk, run, fly, swim, sleep) to loop continuously. Fixes some t-posing problems."),
-                ("strip_anim_prefix", "Strip Animation Prefixes", "Removes prefixes (e.g. 'animation.pokemon.') from animation names. Fixes some t-posing problems."),
-            ]),
-            ("Model & Structure Fixes", [
-                ("convert_generic", "Convert to Generic Model", "Converts the model format to Generic."),
-                ("reserved_names", "Fix Reserved Group Names", "Lowercases reserved group names (Head, Body, LeftArm, etc.). Fixes certain invisible body parts or parts following vanilla movement."),
-                ("mesh_conflicts", "Fix Mesh Name Conflicts", "Renames meshes that share the same name as their parent group. Fixes animation and script issues."),
-                ("prune_empty", "Clean Up Empty Animation Data", "Removes redundant keyframes, identity channels, and empty bone animators to slightly reduce file size."),
-            ]),
-            ("Texture Fixes", [
-                ("base_texture_mapping", "Fix Base Texture & Face Mapping", "Sorts the base texture to slot 0 and standardizes cube faces to use it. Fixes accidental shiny or texture-swapped faces."),
-                ("clean_dedup_textures", "Clean & Deduplicate Textures", "Fixes UV stretching and merges duplicate textures after Bedrock -> Generic conversion."),
-                ("emissive_name", "Fix Emissive Texture Names", "Renames '_emissive.png' to '_e.png' to match Figura's standard."),
-            ])
-        ]
-
-        trace_id = None
-        for cat_title, items in fix_groups:
-            lf = tk.LabelFrame(content_frame, text=cat_title, font=("Segoe UI", 9, "bold"), padx=10, pady=5)
-            lf.pack(fill=tk.X, pady=4)
-            for var_key, label_text, tip_text in items:
-                var = self.fixes_vars[var_key]
-                if var_key == "bake_math":
-                    bake_cb = tk.Checkbutton(lf, text=label_text, variable=var, anchor="w", command=lambda: update_bake_opt_ui())
-                    bake_cb.pack(fill=tk.X, pady=1)
-                    Tooltip(bake_cb, tip_text)
-
-                    bake_opt_frame = tk.Frame(lf)
-                    lbl_rate = tk.Label(bake_opt_frame, text="Rate:")
-                    lbl_rate.pack(side=tk.LEFT, padx=(0, 2))
-                    entry_rate = tk.Entry(bake_opt_frame, textvariable=self.bake_rate_var, width=3)
-                    entry_rate.pack(side=tk.LEFT, padx=(0, 8))
-                    tip_rate = "Sample rate in keyframes per second. Higher rates make complex curves smoother at the cost of file size."
-                    Tooltip(lbl_rate, tip_rate)
-
-                    lbl_interp = tk.Label(bake_opt_frame, text="Interp:")
-                    lbl_interp.pack(side=tk.LEFT, padx=(0, 2))
-                    cb_interp = ttk.Combobox(
-                        bake_opt_frame,
-                        textvariable=self.bake_interp_var,
-                        values=["Linear", "Smooth", "Bézier", "Step"],
-                        state="readonly",
-                        width=7
-                    )
-                    cb_interp.pack(side=tk.LEFT)
-                    tip_interp = "Keyframe curve interpolation mode (Linear, Smooth, Bézier, Step). Linear is recommended."
-                    Tooltip(lbl_interp, tip_interp)
-
-                    def update_bake_opt_ui(*args):
-                        try:
-                            if not dlg.winfo_exists():
-                                return
-                            if self.bake_math_var.get():
-                                bake_opt_frame.pack(after=bake_cb, anchor="w", padx=(20, 0), pady=(0, 3))
-                            else:
-                                bake_opt_frame.pack_forget()
-                        except Exception as e:
-                            print(f"Error in update_bake_opt_ui: {e}")
-
-                    update_bake_opt_ui()
-                    trace_id = self.bake_math_var.trace_add("write", update_bake_opt_ui)
-                else:
-                    cb = tk.Checkbutton(lf, text=label_text, variable=var, anchor="w")
-                    cb.pack(fill=tk.X, pady=1)
-                    Tooltip(cb, tip_text)
-
-        def on_dialog_close():
-            if trace_id:
-                try:
-                    self.bake_math_var.trace_remove("write", trace_id)
-                except Exception:
-                    pass
-            dlg.destroy()
-
-        dlg.protocol("WM_DELETE_WINDOW", on_dialog_close)
-        btn_done = tk.Button(dlg, text="Done", width=12, command=on_dialog_close)
-        btn_done.pack(pady=(8, 12))
-
-    def toggle_advanced_settings(self):
-        if self.adv_expanded:
-            self.adv_frame.pack_forget()
-            self.adv_toggle_btn.config(text="Advanced Settings ▼")
-            self.adv_expanded = False
-            self.update_window_minsize()
-        else:
-            self.adv_frame.pack(before=self.run_btn, pady=5)
-            self.adv_toggle_btn.config(text="Advanced Settings ▲")
-            self.adv_expanded = True
-            self.update_window_minsize()
-        
     def show_status(self, text, color="green"):
         self.status_label.config(text=text, fg=color)
         if self.status_timer:
@@ -1780,18 +1856,22 @@ class AvatarBuilderApp:
 
                 current_name = str(meta.get("name", "")).strip()
                 is_fresh_boot = current_name.lower() in ("", "blankmon")
+                first_load = not getattr(self, "fix_defaults_applied", False)
+                self.fix_defaults_applied = True
 
                 if is_fresh_boot:
                     self.avatar_name_var.set("")
                     self.desc_text.delete("1.0", tk.END)
-                    self.set_all_fixes(True)
-                    self.bake_math_var.set(False)
+                    if first_load:
+                        self.set_all_fixes(True)
+                        self.bake_math_var.set(False)
                 else:
                     self.avatar_name_var.set(current_name)
                     desc_val = str(meta.get("description", ""))
                     self.desc_text.delete("1.0", tk.END)
                     self.desc_text.insert("1.0", desc_val)
-                    self.set_all_fixes(False)
+                    if first_load:
+                        self.set_all_fixes(False)
 
                 self.on_desc_modified()
 
@@ -2631,333 +2711,183 @@ class AvatarBuilderApp:
         btn_save_close_q = tk.Button(dlg, text="Save & Close", command=dlg.destroy, width=15)
         btn_save_close_q.pack(side=tk.BOTTOM, pady=(10, 0))
 
-    def run_setup(self):
-        self.show_status("")
-        model_file = self.model_var.get()
-        if not model_file:
-            self.show_status("Error: Please select a .bbmodel file first.", "red")
-            return
-            
-        poser_display = self.poser_var.get()
-        if not poser_display:
-            self.show_status("Error: Please select a Poser.", "red")
-            return
-            
-        poser = self.poser_mapping.get(poser_display, poser_display)
-        
+    def process_model(self, model_file, add_cry=True):
         modelname = model_file.rsplit(".bbmodel", 1)[0]
-        # Parser for stuff like "mr_mime" -> "Mr Mime", less useful now that the user can type their own name but keeping it for fallback
-        pokename = modelname.replace("_", " ").title()
-        
-        head_suffix = self.head_var.get().strip()
-        if not head_suffix or head_suffix.strip("[]\"' ").upper() in ("NONE", "NIL"):
-            headpath = '"NONE"'
-        else:
-            prefix = self.head_prefix_var.get()
-            # Clean up double dots if a bracket path follows a dot (e.g. models.granbull.['body'])
-            if head_suffix.startswith("[") and prefix.endswith("."):
-                prefix = prefix[:-1]
-                
-            # Fixes groups with protected group names (Fixes Gallade's head)
-            headpath = f"{prefix}{head_suffix}"
-            for res in ["Head", "Body", "RightArm", "LeftArm", "RightLeg", "LeftLeg", "RightPants", "LeftPants", "Jacket", "Hat"]:
-                headpath = headpath.replace(f".{res}", f".{res.lower()}").replace(f"['{res}']", f"['{res.lower()}']")
+        model_path = os.path.join(self.base_path, model_file)
+        with open(model_path, "r", encoding="utf-8") as model_f:
+            fixedmodel = model_f.read()
+        original_model = fixedmodel
 
-        scale = self.scale_var.get().strip() or "1"
-        camheight = self.camheight_var.get().strip() or "1"
-        nameplatepivot = self.nameplatepivot_var.get().strip() or "0"
-        pdollscale = self.pdollscale_var.get().strip() or "1"
-        speedscale_val = "true" if self.speedscale_var.get() else "false"
-        movespeed = self.movespeed_var.get().strip() or "0.35"
-        customcry_val = "true" if self.customcry_var.get() else "false"
-        crosshair_val = "true" if self.crosshair_var.get() else "false"
+        is_non_generic_model = not bool(re.search(r'"model_format"\s*:\s*"(?:free|generic)"', fixedmodel))
+
+        if self.fixes_vars["fix_math_expr"].get():
+            fixedmodel = fixedmodel.replace("Math.", "math.")
+            fixedmodel = re.sub(r"(?i)math\.sin", "Math.sin", fixedmodel)
+            fixedmodel = re.sub(r"(?i)math\.cos", "Math.cos", fixedmodel)
+            fixedmodel = re.sub(r'-?\bNaN\b', "0", fixedmodel)
+
+        if self.fixes_vars["sound_instruction_keyframes"].get():
+            fixedmodel = re.sub(r'"channel"\s*:\s*"sound"\s*,\s*"data_points"\s*:\s*\[\s*\{\s*"effect"\s*:\s*"([a-zA-Z0-9_.]+)"', r'"channel":"timeline","data_points":[{"script":"KeySound(\\"\g<1>\\")"', fixedmodel, flags=re.IGNORECASE)
+
+        if self.fixes_vars["strip_anim_prefix"].get():
+            fixedmodel = re.sub(r"animations?\.[^.\"]+\.", "", fixedmodel)
             
+        if self.fixes_vars["convert_generic"].get():
+            fixedmodel = re.sub(r'"model_format":\s*"[^"]+"', '"model_format":"free"', fixedmodel)
+            
+        # THE GREAT MATH PURGE. lord have mercy
+        if self.fixes_vars["fix_math_expr"].get():
+            fixedmodel = re.sub(r'("[xyz]"\s*:\s*"\s*)-(?=[a-zA-Z(])', r'\g<1>0-', fixedmodel)
+            fixedmodel = re.sub(r'("[xyz]"\s*:\s*"\s*)\+(?=[a-zA-Z(])', r'\g<1>0+', fixedmodel)
+            fixedmodel = re.sub(r'([+\-*/])\s*-\s*([a-zA-Z_][a-zA-Z0-9_.]*|[0-9.]+)(?![a-zA-Z0-9_.]|\()', r'\g<1>(0-\g<2>)', fixedmodel)
+            fixedmodel = re.sub(r'\(\s*-\s*(math\.|q\.|query\.|v\.|[0-9])', r'(0-\g<1>', fixedmodel, flags=re.IGNORECASE)
+            fixedmodel = re.sub(r'\(\s*\+\s*(math\.|q\.|query\.|v\.|[0-9])', r'(\g<1>', fixedmodel, flags=re.IGNORECASE)
+
+        if self.fixes_vars["emissive_name"].get():
+            fixedmodel = fixedmodel.replace("_emissive.png", "_e.png")
+
+        # Fix duplicate names between groups and cubes in the same parent (fixes Mienshao, Charizard)
         try:
-            avatar_path = os.path.join(self.base_path, "avatar.json")
-            with open(avatar_path, "r", encoding="utf-8") as f:
-                meta = json.load(f)
-
-            user_name = self.avatar_name_var.get().strip()
-            meta["name"] = user_name if user_name else pokename.capitalize()
-            
-            user_desc = self.desc_text.get("1.0", tk.END).rstrip("\r\n")
-            if user_desc.strip():
-                meta["description"] = user_desc
-            else:
-                meta["description"] = f"{meta['name']} from Cobblemon.   \nUses the GS animblend library and Katt keybind config"
-            
-            color_val = self.icon_color_var.get().strip()
-            if color_val:
-                if not color_val.startswith("#"):
-                    color_val = "#" + color_val
-                meta["color"] = color_val
-            else:
-                meta["color"] = "#ffffff"
-
-            meta.setdefault("autoScripts", [])
-            while len(meta["autoScripts"]) < 3:
-                meta["autoScripts"].append("")
-            meta["autoScripts"][2] = f"Poser/{poser}"
-            if self.extra_anims_var.get():
-                if "Poser/Extras" not in meta["autoScripts"]:
-                    meta["autoScripts"].append("Poser/Extras")
-            else:
-                meta["autoScripts"] = [s for s in meta["autoScripts"] if s != "Poser/Extras"]
-
-            with open(avatar_path, "w", encoding="utf-8") as f:
-                json.dump(meta, f, indent=4)
+            model_data = json.loads(fixedmodel)
+            uuid_to_element = {el.get("uuid"): el for el in model_data.get("elements", []) if isinstance(el, dict) and "uuid" in el}
                 
-            model_path = os.path.join(self.base_path, model_file)
-            with open(model_path, "r", encoding="utf-8") as model_f:
-                fixedmodel = model_f.read()
-
-            is_non_generic_model = not bool(re.search(r'"model_format"\s*:\s*"(?:free|generic)"', fixedmodel))
-
-            if self.fixes_vars["fix_math_expr"].get():
-                fixedmodel = fixedmodel.replace("Math.", "math.")
-                fixedmodel = re.sub(r"(?i)math\.sin", "Math.sin", fixedmodel)
-                fixedmodel = re.sub(r"(?i)math\.cos", "Math.cos", fixedmodel)
-                fixedmodel = re.sub(r'-?\bNaN\b', "0", fixedmodel)
-
-            if self.fixes_vars["sound_instruction_keyframes"].get():
-                fixedmodel = re.sub(r'"channel"\s*:\s*"sound"\s*,\s*"data_points"\s*:\s*\[\s*\{\s*"effect"\s*:\s*"([a-zA-Z0-9_.]+)"', r'"channel":"timeline","data_points":[{"script":"KeySound(\\"\g<1>\\")"', fixedmodel, flags=re.IGNORECASE)
-
-            if self.fixes_vars["strip_anim_prefix"].get():
-                fixedmodel = re.sub(r"animations?\.[^.\"]+\.", "", fixedmodel)
-            
-            if self.fixes_vars["convert_generic"].get():
-                fixedmodel = re.sub(r'"model_format":\s*"[^"]+"', '"model_format":"free"', fixedmodel)
-            
-            # THE GREAT MATH PURGE. lord have mercy
-            if self.fixes_vars["fix_math_expr"].get():
-                fixedmodel = re.sub(r'("[xyz]"\s*:\s*"\s*)-(?=[a-zA-Z(])', r'\g<1>0-', fixedmodel)
-                fixedmodel = re.sub(r'("[xyz]"\s*:\s*"\s*)\+(?=[a-zA-Z(])', r'\g<1>0+', fixedmodel)
-                fixedmodel = re.sub(r'([+\-*/])\s*-\s*([a-zA-Z_][a-zA-Z0-9_.]*|[0-9.]+)(?![a-zA-Z0-9_.]|\()', r'\g<1>(0-\g<2>)', fixedmodel)
-                fixedmodel = re.sub(r'\(\s*-\s*(math\.|q\.|query\.|v\.|[0-9])', r'(0-\g<1>', fixedmodel, flags=re.IGNORECASE)
-                fixedmodel = re.sub(r'\(\s*\+\s*(math\.|q\.|query\.|v\.|[0-9])', r'(\g<1>', fixedmodel, flags=re.IGNORECASE)
-
-            if self.fixes_vars["emissive_name"].get():
-                fixedmodel = fixedmodel.replace("_emissive.png", "_e.png")
-
-            # Fix duplicate names between groups and cubes in the same parent (fixes Mienshao, Charizard)
-            try:
-                model_data = json.loads(fixedmodel)
-                uuid_to_element = {el.get("uuid"): el for el in model_data.get("elements", []) if isinstance(el, dict) and "uuid" in el}
+            modified_json = False
                 
-                modified_json = False
-                
-                if self.fixes_vars["convert_generic"].get() and not self.fixes_vars["clean_dedup_textures"].get():
-                    if "textures" in model_data and isinstance(model_data["textures"], list):
-                        proj_w = model_data.get("resolution", {}).get("width", 64)
-                        proj_h = model_data.get("resolution", {}).get("height", 64)
-                        for texture in model_data["textures"]:
-                            if isinstance(texture, dict):
-                                tw = texture.get("width") or proj_w
-                                th = texture.get("height") or proj_h
-                                if texture.get("uv_height", th) < th or texture.get("uv_width", tw) < tw:
-                                    texture["uv_width"] = tw
-                                    texture["uv_height"] = th
+            if self.fixes_vars["base_texture_mapping"].get() and is_non_generic_model:
+                # Push shiny and pattern textures to the bottom so the base texture is (hopefully) at index 0 (Fixes Porygon, Arbok)
+                if "textures" in model_data and len(model_data["textures"]) > 0:
+                    def tex_sort(t):
+                        name = t.get("name", "").lower() if isinstance(t, dict) else ""
+                        return 1 if any(x in name for x in ["_shiny", "_pattern", "_alpha", "_e."]) else 0
+                        
+                    model_data["textures"].sort(key=tex_sort)
+                    modified_json = True
+
+                if "elements" in model_data:
+                    for el in model_data.get("elements", []):
+                        if isinstance(el, dict) and "faces" in el:
+                            for face in el["faces"].values():
+                                if isinstance(face, dict) and face.get("texture") != 0:
+                                    face["texture"] = 0
                                     modified_json = True
 
-                if self.fixes_vars["base_texture_mapping"].get() and is_non_generic_model:
-                    # Push shiny and pattern textures to the bottom so the base texture is (hopefully) at index 0 (Fixes Porygon, Arbok)
-                    if "textures" in model_data and len(model_data["textures"]) > 0:
-                        def tex_sort(t):
-                            name = t.get("name", "").lower() if isinstance(t, dict) else ""
-                            return 1 if any(x in name for x in ["_shiny", "_pattern", "_alpha", "_e."]) else 0
-                        
-                        model_data["textures"].sort(key=tex_sort)
-                        modified_json = True
-
-                    if "elements" in model_data:
-                        for el in model_data.get("elements", []):
-                            if isinstance(el, dict) and "faces" in el:
-                                for face in el["faces"].values():
-                                    if isinstance(face, dict) and face.get("texture") != 0:
-                                        face["texture"] = 0
-                                        modified_json = True
-
-                uuid_to_group_name = {}
-                renamed_elements = {}
-                reserved_names = {"Head", "Body", "RightArm", "LeftArm", "RightLeg", "LeftLeg", "RightPants", "LeftPants", "Jacket", "Hat"}
+            uuid_to_group_name = {}
+            renamed_elements = {}
+            reserved_names = {"Head", "Body", "RightArm", "LeftArm", "RightLeg", "LeftLeg", "RightPants", "LeftPants", "Jacket", "Hat"}
                 
-                for group in model_data.get("groups", []):
-                    if isinstance(group, dict) and "uuid" in group and "name" in group:
-                        if self.fixes_vars["reserved_names"].get() and group["name"] in reserved_names:
-                            group["name"] = group["name"].lower()
-                            renamed_elements[group["uuid"]] = group["name"]
-                            modified_json = True
-                        uuid_to_group_name[group["uuid"]] = group["name"]
+            for group in model_data.get("groups", []):
+                if isinstance(group, dict) and "uuid" in group and "name" in group:
+                    if self.fixes_vars["reserved_names"].get() and group["name"] in reserved_names:
+                        group["name"] = group["name"].lower()
+                        renamed_elements[group["uuid"]] = group["name"]
+                        modified_json = True
+                    uuid_to_group_name[group["uuid"]] = group["name"]
 
-                if self.fixes_vars["clean_dedup_textures"].get() and "textures" in model_data and isinstance(model_data["textures"], list):
-                    proj_w = model_data.get("resolution", {}).get("width", 64)
-                    proj_h = model_data.get("resolution", {}).get("height", 64)
-                    seen_names = {}
-                    new_textures = []
-                    old_to_new_idx = {}
+            if self.fixes_vars["clean_dedup_textures"].get() and isinstance(model_data.get("textures"), list):
+                if clean_textures(model_data, self.base_path, is_non_generic_model):
+                    modified_json = True
+
+            def rename_conflicts(nodes):
+                nonlocal modified_json
+                child_groups = set()
                     
-                    for old_idx, texture in enumerate(model_data["textures"]):
-                        if isinstance(texture, dict):
-                            tex_w = texture.get("width")
-                            tex_h = texture.get("height")
-                            
-                            if not tex_w or not tex_h:
-                                src = texture.get("source", "")
-                                if isinstance(src, str):
-                                    hdr = None
-                                    if src.startswith("data:image/png;base64,"):
-                                        try:
-                                            hdr = base64.b64decode(src.split(",", 1)[1][:64])
-                                        except Exception:
-                                            pass
-                                    elif os.path.isfile(src):
-                                        try:
-                                            with open(src, "rb") as img_f:
-                                                hdr = img_f.read(32)
-                                        except Exception:
-                                            pass
-                                    elif os.path.isfile(os.path.join(self.base_path, src)):
-                                        try:
-                                            with open(os.path.join(self.base_path, src), "rb") as img_f:
-                                                hdr = img_f.read(32)
-                                        except Exception:
-                                            pass
-                                    if hdr and hdr.startswith(b"\x89PNG\r\n\x1a\n") and len(hdr) >= 24:
-                                        pw, ph = struct.unpack(">II", hdr[16:24])
-                                        tex_w = tex_w or pw
-                                        tex_h = tex_h or ph
-                                        
-                            tex_w = tex_w or proj_w
-                            tex_h = tex_h or proj_h
-
-                            if texture.get("uv_width") != tex_w or texture.get("uv_height") != tex_h:
-                                texture["uv_width"] = tex_w
-                                texture["uv_height"] = tex_h
-                                modified_json = True
+                for node in nodes:
+                    if isinstance(node, dict):
+                        name = node.get("name", "")
+                        if self.fixes_vars["reserved_names"].get() and name in reserved_names:
+                            node["name"] = name.lower()
+                            renamed_elements[node.get("uuid")] = node["name"]
+                            modified_json = True
+                            name = node["name"]
                                 
-                            tex_name = texture.get("name", "").strip().lower()
-                            if tex_name and tex_name in seen_names:
-                                old_to_new_idx[old_idx] = seen_names[tex_name]
-                                modified_json = True
-                            else:
-                                new_idx = len(new_textures)
-                                if tex_name:
-                                    seen_names[tex_name] = new_idx
-                                old_to_new_idx[old_idx] = new_idx
-                                new_textures.append(texture)
-                        else:
-                            old_to_new_idx[old_idx] = len(new_textures)
-                            new_textures.append(texture)
+                        if not name and "uuid" in node:
+                            name = uuid_to_group_name.get(node["uuid"], "")
+                        if name:
+                            child_groups.add(name)
+                    
+                for node in nodes:
+                    if isinstance(node, str):
+                        element = uuid_to_element.get(node)
+                        if element and element.get("name") in child_groups:
+                            element["name"] = f"{element['name']}_mesh"
+                            renamed_elements[element.get("uuid")] = element["name"]
+                            modified_json = True
+                    elif isinstance(node, dict):
+                        children = node.get("children", [])
+                        if children:
+                            rename_conflicts(children)
+                                
+            if self.fixes_vars["mesh_conflicts"].get() and "outliner" in model_data:
+                rename_conflicts(model_data["outliner"])
+
+            if "animations" not in model_data or not isinstance(model_data["animations"], list):
+                model_data["animations"] = []
+
+            baking_enabled = self.bake_math_var.get()
+            do_auto_loop = self.fixes_vars["auto_loop_anims"].get()
+            do_inst_scripts = self.fixes_vars["sound_instruction_keyframes"].get()
+            do_math_fix = self.fixes_vars["fix_math_expr"].get()
+            do_math_opt = self.fixes_vars["optimize_math_expr"].get()
+
+            for anim in model_data["animations"]:
+                if do_auto_loop:
+                    anim_name = anim.get("name", "")
+                    if anim_name.endswith(('_idle', '_walk', '_run', '_fly', '_swim', '_dive')) or anim_name == "sleep":
+                        if anim.get("loop") != "loop":
+                            anim["loop"] = "loop"
+                            modified_json = True
                             
-                    if len(new_textures) < len(model_data["textures"]):
-                        model_data["textures"] = new_textures
-                        for el in model_data.get("elements", []):
-                            if isinstance(el, dict) and "faces" in el:
-                                for face in el["faces"].values():
-                                    if isinstance(face, dict) and "texture" in face:
-                                        t_val = face["texture"]
-                                        if isinstance(t_val, int) and t_val in old_to_new_idx:
-                                            if face["texture"] != old_to_new_idx[t_val]:
-                                                face["texture"] = old_to_new_idx[t_val]
+                animators = anim.get("animators")
+                    
+                animator_list = []
+                if isinstance(animators, dict):
+                    animator_list = animators.values()
+                elif isinstance(animators, list):
+                    animator_list = animators
+                        
+                for animator in animator_list:
+                    if not isinstance(animator, dict):
+                        continue
+                            
+                    anim_uuid = animator.get("uuid")
+                    if anim_uuid and anim_uuid in renamed_elements:
+                        animator["name"] = renamed_elements[anim_uuid]
+                        modified_json = True
+                            
+                    for kf in animator.get("keyframes", []):
+                        if not isinstance(kf, dict):
+                            continue
+                        ch = kf.get("channel")
+
+                        if do_inst_scripts and ch in ("timeline", "script", "sound"):
+                            for dp in kf.get("data_points", []):
+                                if isinstance(dp, dict):
+                                    if "script" in dp:
+                                        s = dp["script"]
+                                        if isinstance(s, str):
+                                            new_s = fix_instruction_script(s)
+                                            if new_s != s:
+                                                dp["script"] = new_s
+                                                modified_json = True
+                                    elif "effect" in dp:
+                                        kf["channel"] = "timeline"
+                                        dp["script"] = f'KeySound("{dp["effect"]}");'
+                                        del dp["effect"]
+                                        modified_json = True
+                        elif not baking_enabled and (do_math_fix or do_math_opt) and ch in ("rotation", "position", "scale"):
+                            for dp in kf.get("data_points", []):
+                                if isinstance(dp, dict):
+                                    for coord in ("x", "y", "z"):
+                                        val = dp.get(coord)
+                                        if isinstance(val, str) and has_math_expr(val):
+                                            new_val = fix_math_expr(val) if do_math_fix else val
+                                            if do_math_opt:
+                                                new_val = optimize_math_expr(new_val)
+                                            if new_val != val:
+                                                dp[coord] = new_val
                                                 modified_json = True
 
-                def rename_conflicts(nodes):
-                    nonlocal modified_json
-                    child_groups = set()
-                    
-                    for node in nodes:
-                        if isinstance(node, dict):
-                            name = node.get("name", "")
-                            if self.fixes_vars["reserved_names"].get() and name in reserved_names:
-                                node["name"] = name.lower()
-                                renamed_elements[node.get("uuid")] = node["name"]
-                                modified_json = True
-                                name = node["name"]
-                                
-                            if not name and "uuid" in node:
-                                name = uuid_to_group_name.get(node["uuid"], "")
-                            if name:
-                                child_groups.add(name)
-                    
-                    for node in nodes:
-                        if isinstance(node, str):
-                            element = uuid_to_element.get(node)
-                            if element and element.get("name") in child_groups:
-                                element["name"] = f"{element['name']}_mesh"
-                                renamed_elements[element.get("uuid")] = element["name"]
-                                modified_json = True
-                        elif isinstance(node, dict):
-                            children = node.get("children", [])
-                            if children:
-                                rename_conflicts(children)
-                                
-                if self.fixes_vars["mesh_conflicts"].get() and "outliner" in model_data:
-                    rename_conflicts(model_data["outliner"])
-
-                if "animations" not in model_data or not isinstance(model_data["animations"], list):
-                    model_data["animations"] = []
-
-                baking_enabled = self.fixes_vars["bake_math"].get()
-                do_auto_loop = self.fixes_vars["auto_loop_anims"].get()
-                do_inst_scripts = self.fixes_vars["sound_instruction_keyframes"].get()
-                do_math_fix = self.fixes_vars["fix_math_expr"].get()
-
-                for anim in model_data["animations"]:
-                    if do_auto_loop:
-                        anim_name = anim.get("name", "")
-                        if anim_name.endswith(('_idle', '_walk', '_run', '_fly', '_swim', '_dive')) or anim_name == "sleep":
-                            if anim.get("loop") != "loop":
-                                anim["loop"] = "loop"
-                                modified_json = True
-                            
-                    animators = anim.get("animators")
-                    
-                    animator_list = []
-                    if isinstance(animators, dict):
-                        animator_list = animators.values()
-                    elif isinstance(animators, list):
-                        animator_list = animators
-                        
-                    for animator in animator_list:
-                        if not isinstance(animator, dict):
-                            continue
-                            
-                        anim_uuid = animator.get("uuid")
-                        if anim_uuid and anim_uuid in renamed_elements:
-                            animator["name"] = renamed_elements[anim_uuid]
-                            modified_json = True
-                            
-                        for kf in animator.get("keyframes", []):
-                            if not isinstance(kf, dict):
-                                continue
-                            ch = kf.get("channel")
-
-                            if do_inst_scripts and ch in ("timeline", "script", "sound"):
-                                for dp in kf.get("data_points", []):
-                                    if isinstance(dp, dict):
-                                        if "script" in dp:
-                                            s = dp["script"]
-                                            if isinstance(s, str):
-                                                new_s = fix_instruction_script(s)
-                                                if new_s != s:
-                                                    dp["script"] = new_s
-                                                    modified_json = True
-                                        elif "effect" in dp:
-                                            kf["channel"] = "timeline"
-                                            dp["script"] = f'KeySound("{dp["effect"]}");'
-                                            del dp["effect"]
-                                            modified_json = True
-                            elif not baking_enabled and do_math_fix and ch in ("rotation", "position", "scale"):
-                                for dp in kf.get("data_points", []):
-                                    if isinstance(dp, dict):
-                                        for coord in ("x", "y", "z"):
-                                            val = dp.get(coord)
-                                            if isinstance(val, str) and has_math_expr(val):
-                                                new_val = fix_math_expr(val)
-                                                if new_val != val:
-                                                    dp[coord] = new_val
-                                                    modified_json = True
-
+            if add_cry:
                 base_cry_name = modelname.split("_")[0]
                 cry_anim = None
                 for a in model_data["animations"]:
@@ -3071,24 +3001,107 @@ class AvatarBuilderApp:
                     model_data["animations"].append(new_cry_anim)
                     modified_json = True
 
-                if baking_enabled:
-                    bake_rate = self.bake_rate_var.get()
-                    bake_interp = self.bake_interp_var.get()
-                    bake_report = bake_model_animations(model_data, rate=bake_rate, interpolation=bake_interp)
-                    if bake_report:
-                        modified_json = True
+            if baking_enabled:
+                bake_rate = BAKE_PRESETS.get(self.bake_quality_var.get(), BAKE_PRESETS["Quality"])[0]
+                bake_interp = self.bake_interp_var.get()
+                bake_report = bake_model_animations(model_data, rate=bake_rate, interpolation=bake_interp)
+                if bake_report:
+                    modified_json = True
 
-                if self.fixes_vars["prune_empty"].get():
-                    kfs_pruned, anims_pruned, ch_pruned = optimize_model_data(model_data)
-                    if kfs_pruned > 0 or anims_pruned > 0 or ch_pruned > 0:
-                        modified_json = True
+            if self.fixes_vars["prune_empty"].get():
+                kfs_pruned, anims_pruned, ch_pruned = optimize_model_data(model_data)
+                if kfs_pruned > 0 or anims_pruned > 0 or ch_pruned > 0:
+                    modified_json = True
                     
-                fixedmodel = json.dumps(model_data, separators=(',', ':'), ensure_ascii=False)
-            except Exception as e:
-                print(f"Could not resolve mesh name conflicts: {e}")
+            fixedmodel = json.dumps(model_data, separators=(',', ':'), ensure_ascii=False)
+        except Exception as e:
+            print(f"Could not resolve mesh name conflicts: {e}")
 
+        if fixedmodel != original_model:
+            try:
+                backup_model(self.base_path, model_file, original_model)
+            except Exception as e:
+                print(f"Could not back up the model: {e}")
             with open(model_path, "w", encoding="utf-8") as model_f:
                 model_f.write(fixedmodel)
+
+    def run_setup(self):
+        self.show_status("")
+        model_file = self.model_var.get()
+        if not model_file:
+            self.show_status("Error: Please select a .bbmodel file first.", "red")
+            return
+            
+        poser_display = self.poser_var.get()
+        if not poser_display:
+            self.show_status("Error: Please select a Poser.", "red")
+            return
+            
+        poser = self.poser_mapping.get(poser_display, poser_display)
+        
+        modelname = model_file.rsplit(".bbmodel", 1)[0]
+        # Parser for stuff like "mr_mime" -> "Mr Mime", less useful now that the user can type their own name but keeping it for fallback
+        pokename = modelname.replace("_", " ").title()
+        
+        head_suffix = self.head_var.get().strip()
+        if not head_suffix or head_suffix.strip("[]\"' ").upper() in ("NONE", "NIL"):
+            headpath = '"NONE"'
+        else:
+            prefix = self.head_prefix_var.get()
+            # Clean up double dots if a bracket path follows a dot (e.g. models.granbull.['body'])
+            if head_suffix.startswith("[") and prefix.endswith("."):
+                prefix = prefix[:-1]
+                
+            # Fixes groups with protected group names (Fixes Gallade's head)
+            headpath = f"{prefix}{head_suffix}"
+            for res in ["Head", "Body", "RightArm", "LeftArm", "RightLeg", "LeftLeg", "RightPants", "LeftPants", "Jacket", "Hat"]:
+                headpath = headpath.replace(f".{res}", f".{res.lower()}").replace(f"['{res}']", f"['{res.lower()}']")
+
+        scale = self.scale_var.get().strip() or "1"
+        camheight = self.camheight_var.get().strip() or "1"
+        nameplatepivot = self.nameplatepivot_var.get().strip() or "0"
+        pdollscale = self.pdollscale_var.get().strip() or "1"
+        speedscale_val = "true" if self.speedscale_var.get() else "false"
+        movespeed = self.movespeed_var.get().strip() or "0.35"
+        customcry_val = "true" if self.customcry_var.get() else "false"
+        crosshair_val = "true" if self.crosshair_var.get() else "false"
+            
+        try:
+            avatar_path = os.path.join(self.base_path, "avatar.json")
+            with open(avatar_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+
+            user_name = self.avatar_name_var.get().strip()
+            meta["name"] = user_name if user_name else pokename.capitalize()
+            
+            user_desc = self.desc_text.get("1.0", tk.END).rstrip("\r\n")
+            if user_desc.strip():
+                meta["description"] = user_desc
+            else:
+                meta["description"] = f"{meta['name']} from Cobblemon.   \nUses the GS animblend library and Katt keybind config"
+            
+            color_val = self.icon_color_var.get().strip()
+            if color_val:
+                if not color_val.startswith("#"):
+                    color_val = "#" + color_val
+                meta["color"] = color_val
+            else:
+                meta["color"] = "#ffffff"
+
+            meta.setdefault("autoScripts", [])
+            while len(meta["autoScripts"]) < 3:
+                meta["autoScripts"].append("")
+            meta["autoScripts"][2] = f"Poser/{poser}"
+            if self.extra_anims_var.get():
+                if "Poser/Extras" not in meta["autoScripts"]:
+                    meta["autoScripts"].append("Poser/Extras")
+            else:
+                meta["autoScripts"] = [s for s in meta["autoScripts"] if s != "Poser/Extras"]
+
+            with open(avatar_path, "w", encoding="utf-8") as f:
+                json.dump(meta, f, indent=4)
+                
+            self.process_model(model_file)
 
             config_path = os.path.join(self.base_path, "config.lua")
             if not os.path.exists(config_path):
@@ -3226,7 +3239,954 @@ class AvatarBuilderApp:
         except Exception as e:
             self.show_status(f"Error: {str(e)}", "red")
 
+
+FIX_GROUPS = [
+    ("Math & Animation", [
+        ("fix_math_expr", "Fix Math Syntax Errors", "Fixes syntax errors in Molang math (missing operands, NaN, operators, etc.)."),
+        ("optimize_math_expr", "Optimize Math Animations", "Rewrites math keyframes into cheaper Lua: same animation, about half the instructions. Not needed when baking."),
+        ("sound_instruction_keyframes", "Fix Sound & Instruction Keyframes", "Converts Bedrock sound channels and Molang instructions to KeySound. Fixes crashes on flying Pokémon wing flaps and sound effects."),
+        ("auto_loop_anims", "Auto-Loop Standard Animations", "Sets standard animation cycles (idle, walk, run, fly, swim, sleep) to loop continuously. Fixes some t-posing problems."),
+        ("strip_anim_prefix", "Strip Animation Prefixes", "Removes prefixes (e.g. 'animation.pokemon.') from animation names. Fixes some t-posing problems."),
+    ]),
+    ("Model & Structure", [
+        ("convert_generic", "Convert to Generic Model", "Converts the model format to Generic, which Figura needs."),
+        ("reserved_names", "Fix Reserved Group Names", "Lowercases reserved group names (Head, Body, LeftArm, etc.). Fixes certain invisible body parts or parts following vanilla movement."),
+        ("mesh_conflicts", "Fix Mesh Name Conflicts", "Renames meshes that share the same name as their parent group. Fixes animation and script issues."),
+        ("prune_empty", "Clean Up Empty Animation Data", "Removes redundant keyframes and empty animators to shrink the file."),
+    ]),
+    ("Textures", [
+        ("base_texture_mapping", "Fix Base Texture & Face Mapping", "Puts the base texture first and points every face at it. Fixes shiny or swapped textures on Bedrock models."),
+        ("clean_dedup_textures", "Clean & Deduplicate Textures", "Fixes texture sizes and UV stretching after converting from Bedrock, and merges duplicate textures."),
+        ("emissive_name", "Fix Emissive Texture Names", "Renames '_emissive.png' to '_e.png' to match Figura's standard."),
+    ]),
+]
+ANIMATION_FIXES = {"fix_math_expr", "optimize_math_expr", "sound_instruction_keyframes", "auto_loop_anims", "strip_anim_prefix"}
+FIX_PRESETS = {
+    "Recommended": lambda key: True,
+    "Animations only": lambda key: key in ANIMATION_FIXES,
+    "None": lambda key: False,
+}
+NUMBER_FIELDS = ("scale_var", "camheight_var", "nameplatepivot_var", "pdollscale_var", "movespeed_var")
+BAD_BG, OK_BG = "#ffd6d6", "white"
+
+
+TEMPLATE_SCRIPT_DIRS = ("pokemon", "poser")
+TEMPLATE_SCRIPTS = ("config", "keybindanims")
+SCRIPT_DIR = "Extra"          
+DISABLED_EXT = ".disabled"    
+SCRIPT_SKIP_DIRS = {BACKUP_DIR.lower(), ".git", "__pycache__"}
+
+
+def is_template_script(name):
+    low = name.replace("\\", "/").lower()
+    return low in TEMPLATE_SCRIPTS or ("/" in low and low.split("/")[0] in TEMPLATE_SCRIPT_DIRS)
+
+
+def script_key(name):
+    name = name.replace("\\", "/").strip()
+    return (name[:-4] if name.lower().endswith(".lua") else name).lower()
+
+
+def read_avatar_json(base):
+    with open(os.path.join(base, "avatar.json"), "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_avatar_json(base, meta):
+    with open(os.path.join(base, "avatar.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=4)
+
+
+def set_auto_script(base, name, on):
+    meta = read_avatar_json(base)
+    auto = [a for a in meta.get("autoScripts", []) if not (isinstance(a, str) and script_key(a) == script_key(name))]
+    if on:
+        auto.append(name)
+    meta["autoScripts"] = auto
+    write_avatar_json(base, meta)
+
+
+def list_user_scripts(base):
+    try:
+        auto = [a for a in read_avatar_json(base).get("autoScripts", []) if isinstance(a, str)]
+    except Exception:
+        auto = []
+    auto_keys = {script_key(a) for a in auto}
+    found = {}
+    for root, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs if d.lower() not in SCRIPT_SKIP_DIRS]
+        for f in files:
+            low = f.lower()
+            if low.endswith(".lua"):
+                disabled, stem = False, f[:-4]
+            elif low.endswith(DISABLED_EXT):
+                disabled, stem = True, f[:-len(DISABLED_EXT)]
+            else:
+                continue
+            rel = os.path.relpath(os.path.join(root, stem), base).replace("\\", "/")
+            if is_template_script(rel):
+                continue
+            key = rel.lower()
+            if not disabled and key not in auto_keys:
+                continue
+            if key in found and not found[key]["disabled"]:
+                continue
+            found[key] = {"name": rel, "path": os.path.join(root, f), "disabled": disabled,
+                          "auto": key in auto_keys and not disabled, "missing": False}
+    for a in auto:
+        k = script_key(a)
+        if k and not is_template_script(k) and k not in found:
+            found[k] = {"name": a, "path": None, "disabled": False, "auto": True, "missing": True}
+    return sorted(found.values(), key=lambda i: i["name"].lower())
+
+
+def format_name(fmt):
+    return {"free": "Generic", "generic": "Generic", "bedrock": "Bedrock", "bedrock_old": "Bedrock (old)"}.get(fmt, fmt)
+
+
+def analyze_model(path):
+    info = {"ok": False}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+        data = json.loads(text)
+    except Exception as e:
+        info["error"] = str(e)
+        return info
+    anims = data.get("animations", []) or []
+    math_kfs = kfs = 0
+    lengths = {}
+    for a in anims:
+        lengths[a.get("name", "?")] = a.get("length", 0)
+        animators = a.get("animators", {})
+        for an in (animators.values() if isinstance(animators, dict) else animators or []):
+            for kf in an.get("keyframes", []) or []:
+                kfs += 1
+                if kf.get("channel") in ("rotation", "position", "scale") and any(has_math_expr(v) for dp in kf.get("data_points", []) if isinstance(dp, dict) for v in dp.values()):
+                    math_kfs += 1
+    info.update(
+        ok=True, text=text,
+        format=(data.get("meta", {}) or {}).get("model_format", "?"),
+        textures=len(data.get("textures", []) or []),
+        elements=len(data.get("elements", []) or []),
+        animations=len(anims), keyframes=kfs, math_keyframes=math_kfs, lengths=lengths,
+        optimized=text.count(ANIM_TIME_FAST),
+        slow_time=len(re.findall(r'\b(?:q|query)\.anim_time\b', text)),
+        size_kb=len(text.encode("utf-8")) / 1024,
+    )
+    return info
+
+
+class AvatarBuilderAppV2(AvatarBuilderApp):
+    def __init__(self, root, base_path=None, model_file=None):
+        self.last_run_backup = None
+        self._sized = False
+        self._preset_busy = False
+        self.model_only = False
+        self._initial_model = None
+        if model_file:
+            self.use_model_file(model_file)
+            base_path = os.path.dirname(os.path.abspath(model_file))
+        super().__init__(root, base_path)
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if self._initial_model and not self.model_only and self._initial_model in self.model_cb["values"]:
+            self.model_var.set(self._initial_model)
+            self.on_model_select()
+        self.root.bind("<Control-Return>", lambda e: self.run_setup())
+        self.root.bind("<F5>", lambda e: self.refresh_models())
+
+    @staticmethod
+    def is_template_dir(path):
+        return os.path.exists(os.path.join(path, "avatar.json")) and os.path.exists(os.path.join(path, "config.lua"))
+
+    def use_model_file(self, path):
+        folder = os.path.dirname(os.path.abspath(path))
+        self.base_path = folder
+        self._initial_model = os.path.basename(path)
+        self.model_only = not self.is_template_dir(folder)
+
+    def choose_avatar_dir(self, is_valid):
+        if self.model_only:
+            return True
+        self.root.withdraw()
+        f = filedialog.askopenfilename(parent=self.root, title="Select a .bbmodel",
+                                       filetypes=[("Blockbench models", "*.bbmodel")])
+        self.root.update()
+        if not f:
+            return False
+        self.use_model_file(f)
+        self.root.deiconify()
+        return True
+
+    def change_model_file(self):
+        f = filedialog.askopenfilename(parent=self.root, title="Select a .bbmodel", initialdir=self.base_path,
+                                       filetypes=[("Blockbench models", "*.bbmodel")])
+        if f:
+            self.base_path = os.path.dirname(os.path.abspath(f))
+            self.model_var.set(os.path.basename(f))
+            self.last_run_backup = None
+            self.undo_btn.config(state=tk.DISABLED)
+            self.on_model_select()
+
+    def setup_ui(self):
+        self.root.title("Cobblemon Avatar Setup v1.3")
+        style = ttk.Style(self.root)
+        style.configure("Hint.TLabel", foreground="#b35c00")
+
+        bottom = tk.Frame(self.root, padx=12, pady=6)
+        bottom.pack(side=tk.BOTTOM, fill=tk.X)
+        self.nb = ttk.Notebook(self.root)
+        self.nb.pack(fill=tk.BOTH, expand=True, padx=8, pady=(8, 0))
+        self.nb.enable_traversal()
+
+        self.tabs = {}
+        self.number_entries = {}
+        self.toggle_speed_fn = self.toggle_cry_fn = lambda: None
+        if self.model_only:
+            self.build_model_header()
+            pages = (("fixes", "Fixes"), ("bake", "Baking"))
+        else:
+            pages = (("avatar", "Avatar"), ("look", "Appearance"), ("anim", "Animations"), ("scripts", "Scripts"),
+                     ("fixes", "Fixes"), ("backups", "Backups"))
+        for key, title in pages:
+            sf = ScrollFrame(self.nb, padx=14, pady=10)
+            self.nb.add(sf.outer, text=title)
+            self.tabs[key] = sf
+        self.scroll = self.tabs[pages[0][0]]
+        self.page = self.scroll.inner
+
+        if self.model_only:
+            self.model_var = tk.StringVar(value=self._initial_model or "")
+            self.build_fixes_tab(self.tabs["fixes"].inner)
+            self.build_bake_section(self.tabs["bake"].inner)
+        else:
+            self.build_avatar_tab(self.tabs["avatar"].inner)
+            self.build_look_tab(self.tabs["look"].inner)
+            self.build_anim_tab(self.tabs["anim"].inner)
+            self.build_scripts_tab(self.tabs["scripts"].inner)
+            self.build_fixes_tab(self.tabs["fixes"].inner)
+            self.build_backups_tab(self.tabs["backups"].inner)
+        self.build_bottom(bottom)
+
+        for name in NUMBER_FIELDS:
+            getattr(self, name).trace_add("write", lambda *a: self.validate_numbers())
+        for v in self.fixes_vars.values():
+            v.trace_add("write", lambda *a: self.on_fix_changed())
+        self.bake_math_var.trace_add("write", lambda *a: self.update_bake_state())
+        self.speedscale_var.trace_add("write", lambda *a: self.toggle_speed_fn())
+        self.customcry_var.trace_add("write", lambda *a: self.toggle_cry_fn())
+        if hasattr(self, "cry_name"):
+            self.cryfile_var.trace_add("write", lambda *a: self.cry_name.config(text=os.path.basename(self.cryfile_var.get()) or "no file chosen"))
+        self.nb.bind("<<NotebookTabChanged>>", lambda e: self.on_tab_changed())
+
+        self.update_portrait_ui_state()
+        self.update_animated_textures_ui_state()
+        self.update_bake_state()
+        self.on_fix_changed()
+        self.update_window_minsize()
+
+    def section(self, parent, title):
+        lf = tk.LabelFrame(parent, text=title, font=("Segoe UI", 9, "bold"), padx=10, pady=6)
+        lf.pack(fill=tk.X, pady=(0, 8))
+        lf.columnconfigure(1, weight=1)
+        return lf
+
+    def row(self, parent, r, label, widget, tip=None):
+        lbl = tk.Label(parent, text=label)
+        lbl.grid(row=r, column=0, sticky="w", pady=2, padx=(0, 8))
+        widget.grid(row=r, column=1, sticky="ew", pady=2)
+        if tip:
+            Tooltip(lbl, tip)
+            Tooltip(widget, tip)
+        return lbl
+
+    def build_avatar_tab(self, page):
+        sec = self.section(page, "Model")
+        top = tk.Frame(sec)
+        self.model_var = tk.StringVar()
+        self.model_cb = ttk.Combobox(top, textvariable=self.model_var, state="readonly", width=30)
+        self.model_cb.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.model_cb.bind("<<ComboboxSelected>>", self.on_model_select)
+        tk.Button(top, text="Refresh", width=8, command=self.refresh_models).pack(side=tk.LEFT, padx=(5, 0))
+        self.row(sec, 0, ".bbmodel:", top, "Your Pokémon's model. F5 refreshes the list.")
+        self.summary_lbl = tk.Label(sec, text="", justify=tk.LEFT, anchor="w", fg="#444")
+        self.summary_lbl.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.hints_frame = tk.Frame(sec)
+        self.hints_frame.grid(row=2, column=0, columnspan=2, sticky="w")
+
+        sec = self.section(page, "Wardrobe")
+        self.name_entry = tk.Entry(sec, textvariable=self.avatar_name_var, width=34, font=("Segoe UI", 9))
+        self.row(sec, 0, "Name:", self.name_entry, "The display name of your avatar in the Figura wardrobe menu.")
+        self.desc_text = tk.Text(sec, width=34, height=2, wrap=tk.WORD, font=("Segoe UI", 9))
+        self.desc_text.bind("<KeyRelease>", self.on_desc_modified)
+        self.desc_text.bind("<<Modified>>", self.on_desc_modified)
+        lbl = self.row(sec, 1, "Description:", self.desc_text, "The description shown for your avatar in the Figura wardrobe menu.")
+        lbl.grid(sticky="nw")
+
+        sec = self.section(page, "Rig")
+        f = tk.Frame(sec)
+        self.poser_var = tk.StringVar()
+        self.poser_cb = ttk.Combobox(f, textvariable=self.poser_var, state="readonly", width=24)
+        self.poser_cb.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Button(f, text="Auto", width=8, command=self.auto_detect_poser).pack(side=tk.LEFT, padx=(5, 0))
+        self.row(sec, 0, "Poser:", f, "Which animation poser script to use, based on the model's animation set.")
+        f = tk.Frame(sec)
+        self.head_prefix_var = tk.StringVar()
+        tk.Label(f, textvariable=self.head_prefix_var, fg="gray").pack(side=tk.LEFT)
+        self.head_var = tk.StringVar()
+        tk.Entry(f, textvariable=self.head_var, width=12).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Button(f, text="Auto", width=8, command=self.auto_find_head_path).pack(side=tk.LEFT, padx=(5, 0))
+        self.row(sec, 1, "Head group:", f, "Path to the head group in the model, so the head looks where the player looks.")
+
+        tk.Label(page, text="Based on the work of kcin2001\nMade with ♥ by Granbull", fg="grey", font=("Segoe UI", 8)).pack(side=tk.BOTTOM, pady=(4, 0))
+
+    def build_model_header(self):
+        head = tk.Frame(self.root, padx=14, pady=8)
+        head.pack(side=tk.TOP, fill=tk.X, before=self.nb)
+        top = tk.Frame(head)
+        top.pack(fill=tk.X)
+        tk.Button(top, text="Change...", width=9, command=self.change_model_file).pack(side=tk.RIGHT)
+        tk.Label(top, text="Model:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        self.model_path_lbl = tk.Label(top, text="", anchor="w")
+        self.model_path_lbl.pack(side=tk.LEFT, padx=(6, 0), fill=tk.X, expand=True)
+        self.model_path_tip = Tooltip(self.model_path_lbl, "")
+        self.summary_lbl = tk.Label(head, text="", justify=tk.LEFT, anchor="w", fg="#444")
+        self.summary_lbl.pack(anchor="w", pady=(4, 0))
+        self.hints_frame = tk.Frame(head)
+        self.hints_frame.pack(anchor="w")
+
+    def build_look_tab(self, page):
+        sec = self.section(page, "Size & Camera")
+        for r, (var, label, tip) in enumerate((
+                ("scale_var", "Pokémon scale:", "Changes the scale of the model in-game."),
+                ("camheight_var", "Camera height:", "First- and third-person eye height, to match the model's height."),
+                ("nameplatepivot_var", "Nameplate pivot:", "Vertical offset of the nameplate above the model."),
+                ("pdollscale_var", "Paperdoll scale:", "Scale of the avatar in the inventory and Figura's paperdoll."))):
+            e = tk.Entry(sec, textvariable=getattr(self, var), width=10)
+            self.row(sec, r, label, e, tip)
+            e.grid(sticky="w")
+            self.number_entries[var] = e
+
+        sec = self.section(page, "Icons")
+        self.player_icon_btn = tk.Button(sec, text="Browse...", command=self.browse_player_icon)
+        self.player_icon_label = self.row(sec, 0, "Player icon:", self.player_icon_btn,
+                                          "An image shown as your avatar's icon in the Figura menu and the player list (TAB). Squared and optimized automatically.")
+        self.player_icon_btn.grid(sticky="w")
+        f = tk.Frame(sec)
+        self.color_entry = tk.Entry(f, textvariable=self.icon_color_var, width=9)
+        self.color_entry.pack(side=tk.LEFT, padx=(0, 5))
+        self.color_entry.bind("<KeyRelease>", self.on_color_text_change)
+        self.color_preview_btn = tk.Button(f, text="       ", relief=tk.RAISED, bg=self.icon_color_var.get(),
+                                           activebackground=self.icon_color_var.get(), command=self.pick_icon_color, cursor="hand2")
+        self.color_preview_btn.pack(side=tk.LEFT)
+        self.row(sec, 1, "Figura icon color:", f, "Color of the Figura triangle next to your name, and of the text in the Figura menu.")
+        f.grid(sticky="w")
+
+        sec = self.section(page, "Animated Textures")
+        self.anim_tex_summary = tk.Label(sec, text="", justify=tk.LEFT, anchor="w")
+        self.anim_tex_summary.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.btn_anim_tex = tk.Button(sec, text="Edit Animated Textures...", width=24, command=lambda: self.open_and_wait(self.open_animated_textures_dialog))
+        self.btn_anim_tex.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.anim_tex_tooltip = Tooltip(self.btn_anim_tex, "", allow_disabled=True)
+
+    def build_anim_tab(self, page):
+        sec = self.section(page, "Movement")
+        f = tk.Frame(sec)
+        tk.Checkbutton(f, text="Scale walk/run speed", variable=self.speedscale_var).pack(side=tk.LEFT)
+        tk.Label(f, text="Speed:").pack(side=tk.LEFT, padx=(10, 2))
+        self.speed_entry = tk.Entry(f, textvariable=self.movespeed_var, width=6)
+        self.speed_entry.pack(side=tk.LEFT)
+        self.number_entries["movespeed_var"] = self.speed_entry
+        f.grid(row=0, column=0, columnspan=2, sticky="w")
+        Tooltip(f, "Scales walk/run animation speed based on your Minecraft velocity.")
+        chk = tk.Checkbutton(sec, text="Extra animations (riding, sneaking)", variable=self.extra_anims_var)
+        chk.grid(row=1, column=0, columnspan=2, sticky="w")
+        Tooltip(chk, "Enables the 'Extras' poser, which adds the 'riding', 'ground_idle_sneak' and 'ground_walk_sneak' animations.")
+
+        def toggle_speed():
+            self.speed_entry.config(state=tk.NORMAL if self.speedscale_var.get() else tk.DISABLED)
+        self.toggle_speed_fn = toggle_speed
+
+        sec = self.section(page, "Cry")
+        f = tk.Frame(sec)
+        tk.Checkbutton(f, text="Custom cry", variable=self.customcry_var).pack(side=tk.LEFT)
+        self.cry_btn = tk.Button(f, text="Browse...", command=self.select_cry)
+        self.cry_btn.pack(side=tk.LEFT, padx=(10, 5))
+        self.cry_name = tk.Label(f, text="no file chosen", fg="gray")
+        self.cry_name.pack(side=tk.LEFT)
+        f.grid(row=0, column=0, columnspan=2, sticky="w")
+        Tooltip(f, "A custom sound (.ogg) played with your avatar's cry animation.")
+
+        def toggle_cry():
+            on = self.customcry_var.get()
+            self.cry_btn.config(state=tk.NORMAL if on else tk.DISABLED)
+            if on and not self.cryfile_var.get() and self.model_var.get():
+                modelname = self.model_var.get().rsplit(".bbmodel", 1)[0]
+                for cand in (f"{modelname.split('_')[0]}_cry.ogg", f"{modelname}_cry.ogg"):
+                    p = os.path.join(self.base_path, cand)
+                    if os.path.exists(p):
+                        self.cryfile_var.set(p)
+                        break
+        self.toggle_cry_fn = toggle_cry
+
+        self.build_bake_section(page)
+
+        sec = self.section(page, "Quirks")
+        self.quirks_summary = tk.Label(sec, text="", justify=tk.LEFT, anchor="w")
+        self.quirks_summary.grid(row=0, column=0, columnspan=2, sticky="w")
+        tk.Button(sec, text="Edit Quirks...", width=24, command=lambda: self.open_and_wait(self.open_quirks_dialog)).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+    def build_bake_section(self, page):
+        sec = self.section(page, "Animation Baking")
+        self.bake_chk = tk.Checkbutton(sec, text="Bake math animations", variable=self.bake_math_var, font=("Segoe UI", 9, "bold"))
+        self.bake_chk.grid(row=1, column=0, columnspan=2, sticky="w")
+        Tooltip(self.bake_chk, "Turns math curves into normal keyframes. Fixes 'resource limits' errors, but adds a few KB.")
+        self.bake_widgets = []
+        for i, (name, (rate, desc)) in enumerate(BAKE_PRESETS.items()):
+            rb = tk.Radiobutton(sec, text=f"{name}  ({rate} keyframes a second)", variable=self.bake_quality_var, value=name)
+            rb.grid(row=2 + i, column=0, columnspan=2, sticky="w", padx=(20, 0))
+            Tooltip(rb, desc)
+            self.bake_widgets.append(rb)
+        f = tk.Frame(sec)
+        lbl = tk.Label(f, text="Curve:")
+        lbl.pack(side=tk.LEFT)
+        self.bake_interp_cb = ttk.Combobox(f, textvariable=self.bake_interp_var, values=["Linear", "Smooth", "Bézier", "Step"], state="readonly", width=8)
+        self.bake_interp_cb.pack(side=tk.LEFT, padx=(4, 0))
+        f.grid(row=5, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=(2, 0))
+        Tooltip(lbl, "How Figura moves between baked keyframes. Linear makes smaller files.")
+        self.bake_widgets.append(lbl)
+
+    def build_fixes_tab(self, page):
+        f = tk.Frame(page)
+        f.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(f, text="Preset:").pack(side=tk.LEFT)
+        self.fix_preset_var = tk.StringVar(value="Recommended")
+        cb = ttk.Combobox(f, textvariable=self.fix_preset_var, values=list(FIX_PRESETS), state="readonly", width=16)
+        cb.pack(side=tk.LEFT, padx=(5, 0))
+        cb.bind("<<ComboboxSelected>>", lambda e: self.apply_fix_preset())
+        for title, items in FIX_GROUPS:
+            sec = self.section(page, title)
+            for r, (key, label, tip) in enumerate(items):
+                chk = tk.Checkbutton(sec, text=label, variable=self.fixes_vars[key], anchor="w")
+                chk.grid(row=r, column=0, columnspan=2, sticky="w")
+                Tooltip(chk, tip)
+
+    def build_scripts_tab(self, page):
+        f = tk.Frame(page)
+        f.pack(fill=tk.BOTH, expand=True)
+        sb = tk.Scrollbar(f, orient=tk.VERTICAL)
+        self.script_tree = ttk.Treeview(f, columns=("script", "state"), show="headings", height=8, selectmode="browse", yscrollcommand=sb.set)
+        sb.config(command=self.script_tree.yview)
+        self.script_tree.heading("script", text="Script")
+        self.script_tree.heading("state", text="State")
+        self.script_tree.column("script", width=210, anchor="w")
+        self.script_tree.column("state", width=120, anchor="w")
+        self.script_tree.tag_configure("disabled", foreground="gray")
+        self.script_tree.tag_configure("missing", foreground="#c00000")
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.script_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.script_tree.bind("<<TreeviewSelect>>", lambda e: self.update_script_buttons())
+        self.script_tree.bind("<Button-1>", self.on_script_click)
+        self.script_click = (None, 0)
+        self.script_tree.bind("<Delete>", lambda e: self.remove_script())
+
+        btns = tk.Frame(page)
+        btns.pack(anchor="w", pady=(8, 0))
+        b = tk.Button(btns, text="Add Scripts...", width=14, command=self.add_scripts)
+        b.grid(row=0, column=0, padx=(0, 5), pady=2)
+        self.btn_script_enable = tk.Button(btns, text="Disable", width=14, command=self.toggle_script_enabled)
+        self.btn_script_enable.grid(row=0, column=1, padx=(0, 5), pady=2)
+        self.btn_script_remove = tk.Button(btns, text="Remove", width=14, command=self.remove_script)
+        self.btn_script_remove.grid(row=0, column=2, pady=2)
+        self.script_items = []
+
+    def refresh_scripts(self, select=None):
+        if not hasattr(self, "script_tree"):
+            return
+        self.script_items = list_user_scripts(self.base_path)
+        self.script_tree.delete(*self.script_tree.get_children())
+        for i, it in enumerate(self.script_items):
+            if it["missing"]:
+                state, tag = "Missing file", "missing"
+            elif it["disabled"]:
+                state, tag = "Disabled", "disabled"
+            else:
+                state, tag = "Enabled", ""
+            iid = self.script_tree.insert("", tk.END, iid=str(i), values=(it["name"], state), tags=(tag,) if tag else ())
+            if select and script_key(it["name"]) == script_key(select):
+                self.script_tree.selection_set(iid)
+                self.script_tree.see(iid)
+        live = sum(1 for it in self.script_items if it["auto"] and not it["missing"])
+        self.nb.tab(self.tabs["scripts"].outer, text=f"Scripts ({live})" if self.script_items else "Scripts")
+        self.update_script_buttons()
+
+    def selected_script(self):
+        sel = self.script_tree.selection()
+        return self.script_items[int(sel[0])] if sel and int(sel[0]) < len(self.script_items) else None
+
+    def update_script_buttons(self):
+        it = self.selected_script()
+        state = lambda on: tk.NORMAL if on else tk.DISABLED
+        self.btn_script_enable.config(state=state(it and not it["missing"]),
+                                      text="Disable" if it and it["auto"] else "Enable")
+        self.btn_script_remove.config(state=state(it))
+
+    def script_action(self, fn, done_msg, select=None):
+        try:
+            fn()
+        except Exception as e:
+            messagebox.showerror("Scripts", str(e), parent=self.root)
+            self.refresh_scripts(select)
+            return False
+        self.refresh_scripts(select)
+        self.show_status(done_msg, "green")
+        return True
+
+    def add_scripts(self):
+        files = filedialog.askopenfilenames(parent=self.root, title="Add scripts", filetypes=[("Lua scripts", "*.lua")])
+        added = []
+        for src in files:
+            src = os.path.abspath(src)
+            base = os.path.abspath(self.base_path)
+            if os.path.normcase(src).startswith(os.path.normcase(base) + os.sep):
+                name = os.path.relpath(src, base)[:-4].replace("\\", "/")
+            else:
+                dest_dir = os.path.join(base, SCRIPT_DIR)
+                dest = os.path.join(dest_dir, os.path.basename(src))
+                name = f"{SCRIPT_DIR}/{os.path.basename(src)[:-4]}"
+                if os.path.exists(dest) and not messagebox.askyesno(
+                        "Add scripts", f"{name}.lua is already in the avatar. Replace it?", parent=self.root):
+                    continue
+                os.makedirs(dest_dir, exist_ok=True)
+                shutil.copy2(src, dest)
+                old = dest[:-4] + DISABLED_EXT
+                if os.path.exists(old):
+                    os.remove(old)
+            if is_template_script(name):
+                messagebox.showwarning("Add scripts", f"{name} is one of the template's scripts, so it's managed by the setup.", parent=self.root)
+                continue
+            set_auto_script(self.base_path, name, True)
+            added.append(name)
+        if added:
+            self.refresh_scripts(added[-1])
+            self.show_status(f"Added {', '.join(n.split('/')[-1] for n in added)}.", "green")
+
+    def on_script_click(self, e):
+        row = self.script_tree.identify_row(e.y)
+        last_row, last_time = self.script_click
+        if row and row == last_row and e.time - last_time <= 500:
+            self.script_click = (None, 0)
+            self.script_tree.selection_set(row)
+            self.toggle_script_enabled()
+            return "break"
+        self.script_click = (row, e.time)
+
+    def toggle_script_enabled(self):
+        it = self.selected_script()
+        if not it or it["missing"]:
+            return
+        path = it["path"]
+
+        def enable():
+            if it["disabled"]:
+                target = path[:-len(DISABLED_EXT)] + ".lua"
+                if os.path.exists(target):
+                    raise RuntimeError(f"{os.path.basename(target)} already exists next to it.")
+                os.rename(path, target)
+            set_auto_script(self.base_path, it["name"], True)
+
+        def disable():
+            target = path[:-4] + DISABLED_EXT
+            if os.path.exists(target):
+                os.remove(target)
+            os.rename(path, target)
+            set_auto_script(self.base_path, it["name"], False)
+
+        if it["auto"]:
+            self.script_action(disable, f"{it['name']} disabled.", it["name"])
+        else:
+            self.script_action(enable, f"{it['name']} enabled.", it["name"])
+
+    def remove_script(self):
+        it = self.selected_script()
+        if not it:
+            return
+        if it["missing"]:
+            msg = f"Remove {it['name']} from autoScripts? (Its file is already gone.)"
+        else:
+            msg = f"Delete {os.path.basename(it['path'])}?\n\nThis can't be undone. (Disable keeps the file instead.)"
+        if not messagebox.askyesno("Remove script", msg, parent=self.root):
+            return
+
+        def remove():
+            if it["path"]:
+                os.remove(it["path"])
+            set_auto_script(self.base_path, it["name"], False)
+        self.script_action(remove, f"Removed {it['name']}.")
+
+    def build_backups_tab(self, page):
+        f = tk.Frame(page)
+        f.pack(fill=tk.BOTH, expand=True)
+        sb = tk.Scrollbar(f, orient=tk.VERTICAL)
+        self.backup_list = tk.Listbox(f, height=7, width=46, activestyle="none", yscrollcommand=sb.set, exportselection=False)
+        sb.config(command=self.backup_list.yview)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.backup_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.backup_list.bind("<<ListboxSelect>>", lambda e: self.update_backup_buttons())
+        self.backup_list.bind("<Double-Button-1>", lambda e: self.restore_selected_backup())
+        btns = tk.Frame(page)
+        btns.pack(anchor="w", pady=(8, 0))
+        self.btn_restore = tk.Button(btns, text="Restore", width=12, command=self.restore_selected_backup)
+        self.btn_restore.pack(side=tk.LEFT, padx=(0, 5))
+        self.btn_delete = tk.Button(btns, text="Delete", width=12, command=self.delete_selected_backup)
+        self.btn_delete.pack(side=tk.LEFT, padx=(0, 5))
+        self.backup_list.bind("<Delete>", lambda e: self.delete_selected_backup())
+        self.backup_items = []
+
+    def build_bottom(self, bar):
+        ttk.Separator(bar).pack(fill=tk.X, pady=(0, 6))
+        row = tk.Frame(bar)
+        row.pack(fill=tk.X)
+        self.run_btn = tk.Button(row, text="Run Setup", width=14, font=("Segoe UI", 9, "bold"), command=self.run_setup)
+        self.run_btn.pack(side=tk.LEFT)
+        Tooltip(self.run_btn, "Ctrl+Enter")
+        self.undo_btn = tk.Button(row, text="Undo Last Run", width=14, state=tk.DISABLED, command=self.undo_last_run)
+        self.undo_btn.pack(side=tk.LEFT, padx=(6, 0))
+        Tooltip(self.undo_btn, "Restores the .bbmodel from before the last run.", allow_disabled=True)
+        self.details_btn = tk.Button(row, text="Show details", relief=tk.FLAT, fg="#0066cc", cursor="hand2", command=self.toggle_report)
+        self.status_label = tk.Label(row, text="", fg="green", wraplength=200, justify=tk.LEFT, anchor="w")
+        self.status_label.pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
+        self.report_frame = tk.LabelFrame(bar, text="Last run", font=("Segoe UI", 9, "bold"), padx=8, pady=4)
+        self.report_lbl = tk.Label(self.report_frame, text="", justify=tk.LEFT, anchor="w", wraplength=380)
+        self.report_lbl.pack(fill=tk.X)
+        self.report_open = False
+
+    def toggle_report(self, show=None):
+        self.report_open = (not self.report_open) if show is None else show
+        if self.report_open:
+            self.report_frame.pack(fill=tk.X, pady=(6, 0))
+        else:
+            self.report_frame.pack_forget()
+        self.details_btn.config(text="Hide details" if self.report_open else "Show details")
+
+    def update_window_minsize(self):
+        if self._sized:
+            self.root.minsize(*self.min_size)
+            return
+        self._sized = True
+        self.root.update_idletasks()
+        max_w = self.root.winfo_screenwidth() - 80
+        max_h = self.root.winfo_screenheight() - 120
+        for sf in self.tabs.values():
+            sf.fit(max_w, max_h)
+        self.root.update_idletasks()
+        w = min(max(self.root.winfo_reqwidth(), 440), max_w)
+        h = min(self.root.winfo_reqheight(), max_h)
+        self.min_size = (max(w, MIN_WINDOW_W), max(h, MIN_WINDOW_H))
+        self.root.minsize(*self.min_size)
+        self.root.geometry(f"{w}x{h}")
+
+    def open_and_wait(self, opener):
+        before = set(self.root.winfo_children())
+        opener()
+        for w in set(self.root.winfo_children()) - before:
+            if isinstance(w, tk.Toplevel):
+                self.root.wait_window(w)
+        self.update_lists_summary()
+
+    def on_tab_changed(self):
+        if "scripts" in self.tabs and str(self.nb.select()) == str(self.tabs["scripts"].outer):
+            self.refresh_scripts()
+        if "backups" in self.tabs and str(self.nb.select()) == str(self.tabs["backups"].outer):
+            self.refresh_backups()
+
+    def validate_numbers(self):
+        ok = True
+        for var, entry in getattr(self, "number_entries", {}).items():
+            try:
+                float(getattr(self, var).get())
+                good = True
+            except ValueError:
+                good = False
+            ok &= good
+            entry.config(bg=OK_BG if good else BAD_BG)
+        return ok
+
+    def on_fix_changed(self):
+        on = sum(v.get() for v in self.fixes_vars.values())
+        self.nb.tab(self.tabs["fixes"].outer, text=f"Fixes ({on}/{len(self.fixes_vars)})")
+        if not self._preset_busy:
+            match = next((n for n, rule in FIX_PRESETS.items() if all(v.get() == rule(k) for k, v in self.fixes_vars.items())), "Custom")
+            self.fix_preset_var.set(match)
+
+    def apply_fix_preset(self):
+        rule = FIX_PRESETS.get(self.fix_preset_var.get())
+        if not rule:
+            return
+        self._preset_busy = True
+        for k, v in self.fixes_vars.items():
+            v.set(rule(k))
+        self._preset_busy = False
+        self.on_fix_changed()
+
+    def update_bake_state(self):
+        on = self.bake_math_var.get()
+        for w in self.bake_widgets:
+            w.config(state=tk.NORMAL if on else tk.DISABLED)
+        self.bake_interp_cb.config(state="readonly" if on else tk.DISABLED)
+
+    def select_cry(self):
+        path = filedialog.askopenfilename(parent=self.root, filetypes=[("OGG Audio Files", "*.ogg")])
+        if path:
+            self.cryfile_var.set(path)
+            self.show_status(f"Custom cry selected ({os.path.basename(path)})!", "green")
+
+    def update_lists_summary(self):
+        if self.model_only:
+            return
+        n = len(self.anim_textures_data)
+        if str(self.btn_anim_tex.cget("state")) == "disabled":
+            self.anim_tex_summary.config(text="Not available with the old kcin2001 template.", fg="gray")
+        else:
+            names = ", ".join(i.get("animtexname") or i.get("part", "?") for i in self.anim_textures_data[:4])
+            self.anim_tex_summary.config(text=f"{n} set up" + (f": {names}" + ("..." if n > 4 else "") if n else ""), fg="black")
+        q = len(self.quirks_data)
+        names = ", ".join(str(i.get("name", "?")) for i in self.quirks_data[:4])
+        self.quirks_summary.config(text=f"{q} set up" + (f": {names}" + ("..." if q > 4 else "") if q else ""))
+
+    def update_model_summary(self):
+        for w in self.hints_frame.winfo_children():
+            w.destroy()
+        self.hints_frame.config(height=1)
+        model = self.model_var.get()
+        if not model:
+            self.summary_lbl.config(text="No model selected.")
+            return
+        info = analyze_model(os.path.join(self.base_path, model))
+        if not info["ok"]:
+            self.summary_lbl.config(text=f"Couldn't read this model: {info.get('error', '')}", fg="red")
+            return
+        fmt = format_name(info["format"])
+        self.summary_lbl.config(fg="#444", text=(
+            f"{fmt} model | {info['size_kb']:.0f} KB | {info['elements']} cubes | {info['textures']} textures\n"
+            f"{info['animations']} animations | {info['math_keyframes']} math keyframes"))
+        hints = []
+        if info["format"] not in ("free", "generic"):
+            hints.append("Bedrock model: keep 'Convert to Generic' on in Fixes.")
+        if info["math_keyframes"]:
+            if info["slow_time"] and not self.fixes_vars["optimize_math_expr"].get():
+                hints.append("Math animations found: 'Optimize Math Animations' (Fixes) would make them cheaper.")
+            hints.append(f"If you get 'resource limits' errors, try Animation Baking ({'Baking' if self.model_only else 'Animations'} tab).")
+        for h in hints:
+            ttk.Label(self.hints_frame, text="- " + h, style="Hint.TLabel", wraplength=360, justify=tk.LEFT).pack(anchor="w")
+
+    def load_posers(self):
+        if not self.model_only:
+            super().load_posers()
+
+    def refresh_models(self):
+        if self.model_only:
+            self.on_model_select()
+            return
+        current = self.model_var.get()
+        if not hasattr(self, "summary_lbl") or not current:
+            super().refresh_models()
+            return
+        models = [f for f in os.listdir(self.base_path) if f.endswith(".bbmodel") and f.lower() != "portrait.bbmodel"]
+        self.model_cb["values"] = models
+        if current not in models:
+            super().refresh_models()
+            return
+        self.update_model_summary()
+        self.update_lists_summary()
+        self.update_portrait_ui_state()
+        self.refresh_backups()
+        self.refresh_scripts()
+
+    def on_model_select(self, event=None):
+        if self.model_only:
+            path = os.path.join(self.base_path, self.model_var.get())
+            folder = os.path.basename(os.path.dirname(path))
+            self.model_path_lbl.config(text=f"{os.path.basename(path)}   (in {folder})")
+            self.model_path_tip.text = path
+            self.update_model_summary()
+            return
+        super().on_model_select(event)
+        if hasattr(self, "summary_lbl"):
+            self.update_model_summary()
+            self.update_lists_summary()
+            self.toggle_speed_fn()
+            self.toggle_cry_fn()
+            self.refresh_backups()
+            self.refresh_scripts()
+
+    def update_animated_textures_ui_state(self):
+        super().update_animated_textures_ui_state()
+        if hasattr(self, "anim_tex_summary"):
+            self.update_lists_summary()
+
+    def refresh_backups(self):
+        if not hasattr(self, "backup_list"):
+            return
+        self.backup_items = list_backups(self.base_path)
+        self.backup_list.delete(0, tk.END)
+        for path, name, when in self.backup_items:
+            self.backup_list.insert(tk.END, f"{name}  -  {when.strftime('%Y-%m-%d %H:%M:%S')}  ({os.path.getsize(path) / 1024:.0f} KB)")
+        if not self.backup_items:
+            self.backup_list.insert(tk.END, "No backups yet.")
+        self.nb.tab(self.tabs["backups"].outer, text=f"Backups ({len(self.backup_items)})" if self.backup_items else "Backups")
+        self.update_backup_buttons()
+
+    def update_backup_buttons(self):
+        ok = bool(self.backup_items and self.backup_list.curselection())
+        self.btn_restore.config(state=tk.NORMAL if ok else tk.DISABLED)
+        self.btn_delete.config(state=tk.NORMAL if ok else tk.DISABLED)
+
+    def delete_selected_backup(self):
+        sel = self.backup_list.curselection()
+        if not self.backup_items or not sel:
+            return
+        path, name, when = self.backup_items[sel[0]]
+        if not messagebox.askyesno("Delete backup", f"Delete the {name} backup from {when.strftime('%Y-%m-%d %H:%M:%S')}?\n\n"
+                                   "This can't be undone.", parent=self.root):
+            return
+        try:
+            os.remove(path)
+        except OSError as e:
+            messagebox.showerror("Delete backup", f"Could not delete this backup:\n{e}", parent=self.root)
+            return
+        if self.last_run_backup and os.path.normcase(self.last_run_backup[0]) == os.path.normcase(path):
+            self.last_run_backup = None
+            self.undo_btn.config(state=tk.DISABLED)
+        self.refresh_backups()
+        self.show_status("Backup deleted.", "green")
+
+    def restore_selected_backup(self):
+        sel = self.backup_list.curselection()
+        if not self.backup_items or not sel:
+            return
+        path, name, when = self.backup_items[sel[0]]
+        if not messagebox.askyesno("Restore backup", f"Replace {name} with the copy from {when.strftime('%Y-%m-%d %H:%M:%S')}?\n\n"
+                                   "The current model will be overwritten and isn't backed up.", parent=self.root):
+            return
+        self.do_restore(path, name, f"Restored {name} from {when.strftime('%Y-%m-%d %H:%M')}.")
+
+    def do_restore(self, path, name, message):
+        try:
+            restore_backup(self.base_path, path, name)
+        except Exception as e:
+            messagebox.showerror("Restore backup", f"Could not restore this backup:\n{e}", parent=self.root)
+            return False
+        self.last_run_backup = None
+        self.undo_btn.config(state=tk.DISABLED)
+        if self.model_var.get() == name:
+            self.on_model_select()
+        self.refresh_backups()
+        self.show_status(message, "green")
+        return True
+
+    def undo_last_run(self):
+        if not self.last_run_backup:
+            return
+        path, name = self.last_run_backup
+        if not os.path.exists(path):
+            messagebox.showerror("Undo", "That run's backup isn't there any more.", parent=self.root)
+            return
+        if messagebox.askyesno("Undo last run", f"Put {name} back the way it was before the last run?", parent=self.root):
+            if self.do_restore(path, name, f"Undid the last run on {name}."):
+                self.report_lbl.config(text=self.report_lbl.cget("text") + "\n(undone)")
+
+    def run_setup(self):
+        if not self.validate_numbers():
+            self.nb.select(self.tabs["look"].outer if any(
+                self.number_entries[v].cget("bg") == BAD_BG for v in NUMBER_FIELDS if v != "movespeed_var") else self.tabs["anim"].outer)
+            self.show_status("Some numbers aren't valid (marked in red).", "red")
+            return
+        model = self.model_var.get()
+        model_path = os.path.join(self.base_path, model) if model else ""
+        before = analyze_model(model_path) if model_path else {"ok": False}
+        backups_before = {p for p, _, _ in list_backups(self.base_path, model)} if model else set()
+
+        self.run_btn.config(state=tk.DISABLED)
+        self.root.config(cursor="watch")
+        self.status_label.config(text="Working...", fg="black")
+        self.root.update()
+        try:
+            if self.model_only:
+                self.run_model_fixes()
+            else:
+                super().run_setup()
+        finally:
+            self.run_btn.config(state=tk.NORMAL)
+            self.root.config(cursor="")
+
+        failed = self.status_label.cget("fg") == "red"
+        after = analyze_model(model_path) if model_path else {"ok": False}
+        new_backups = [b for b in list_backups(self.base_path, model) if b[0] not in backups_before] if model else []
+        self.last_run_backup = (new_backups[0][0], model) if new_backups and not failed else None
+        self.undo_btn.config(state=tk.NORMAL if self.last_run_backup else tk.DISABLED)
+        self.show_report(before, after, failed, bool(new_backups))
+        self.refresh_backups()
+        if not failed:
+            self.update_model_summary()
+
+    def run_model_fixes(self):
+        model = self.model_var.get()
+        if not model or not os.path.isfile(os.path.join(self.base_path, model)):
+            self.show_status("Error: the .bbmodel isn't there any more.", "red")
+            return
+        try:
+            self.process_model(model, add_cry=False)
+        except Exception as e:
+            self.show_status(f"Error: {e}", "red")
+            return
+        self.show_status("Model fixed!", "green")
+
+    def show_report(self, before, after, failed, backed_up):
+        lines = []
+        if failed:
+            lines.append("The setup stopped: " + self.status_label.cget("text"))
+        elif before.get("ok") and after.get("ok"):
+            if before["text"] == after["text"]:
+                lines.append("Model was already up to date: the .bbmodel didn't change.")
+            else:
+                if before["format"] != after["format"]:
+                    lines.append(f"Format: {format_name(before['format'])} -> {format_name(after['format'])}")
+                if before["textures"] != after["textures"]:
+                    lines.append(f"Textures: {before['textures']} -> {after['textures']}")
+                if before["animations"] != after["animations"]:
+                    lines.append(f"Animations: {before['animations']} -> {after['animations']}")
+                if before["math_keyframes"] != after["math_keyframes"] or before["keyframes"] != after["keyframes"]:
+                    lines.append(f"Keyframes: {before['keyframes']} -> {after['keyframes']} "
+                                 f"(math: {before['math_keyframes']} -> {after['math_keyframes']})")
+                if after["optimized"] > before["optimized"]:
+                    lines.append(f"Optimized math: {after['optimized'] - before['optimized']} expressions")
+                changed = [f"{n} {before['lengths'][n]}s -> {l}s" for n, l in after["lengths"].items()
+                           if n in before["lengths"] and abs(float(before["lengths"][n] or 0) - float(l or 0)) > 1e-6]
+                if changed:
+                    lines.append("Loop lengths: " + ", ".join(changed[:4]) + (f" (+{len(changed) - 4} more)" if len(changed) > 4 else ""))
+                lines.append(f"Size: {before['size_kb']:.0f} KB -> {after['size_kb']:.0f} KB")
+                if backed_up:
+                    lines.append("Old model backed up (Undo Last Run puts it back).")
+            if not self.model_only:
+                lines.append("avatar.json and config.lua updated.")
+        else:
+            lines.append(self.status_label.cget("text") or "Done.")
+        self.report_lbl.config(text="\n".join(lines), fg="red" if failed else "black")
+        if not self.details_btn.winfo_ismapped():
+            self.details_btn.pack(side=tk.RIGHT, before=self.status_label)
+
+
 if __name__ == "__main__":
     root = tk.Tk()
-    app = AvatarBuilderApp(root)
-    root.mainloop()
+    arg = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1].lower().endswith(".bbmodel") and os.path.isfile(sys.argv[1]) else None
+    app = AvatarBuilderAppV2(root, model_file=arg)
+    try:
+        if root.winfo_exists():
+            root.mainloop()
+    except tk.TclError:
+        pass
